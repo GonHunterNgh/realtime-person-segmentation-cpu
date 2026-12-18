@@ -1,0 +1,28 @@
+# Môi trường ảo Python và bộ nhớ đệm
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Hệ điều hành và IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Tài liệu Word và biến môi trường / bí mật
+*.docx
+*.doc
+.env
+.env.*
+*.key
+*.pem
+
+# Tệp ảnh chụp thử và dữ liệu tạm sinh tự động khi chạy
+outputs/*.png
+outputs/*.jpg
+outputs/sample_gt/
+assets/sample_test.mp4

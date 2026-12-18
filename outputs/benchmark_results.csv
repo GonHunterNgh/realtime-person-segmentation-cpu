@@ -1,0 +1,8 @@
+﻿config,resolution,method,refine,fps,target_fps,passed,capture_ms,segment_ms,effect_ms,total_ms,delta_m,note
+Xóa phông nền,640×480,Cổ điển,Tắt,184.39,25.0,True,0.10,1.11,4.22,5.42,0.02972,ΔM_t=0.0297; biên thô dễ rung hơn
+Xóa phông nền,640×480,Cổ điển,Bật,149.97,25.0,True,0.09,2.44,4.14,6.67,0.02571,ΔM_t=0.0257; biên mượt & ổn định
+Xóa phông nền,640×480,MediaPipe,Tắt,168.77,25.0,True,0.09,1.60,4.23,5.92,0.00679,ΔM_t=0.0068; biên thô dễ rung hơn
+Xóa phông nền,640×480,MediaPipe,Bật,140.60,25.0,True,0.10,2.98,4.03,7.11,0.00641,ΔM_t=0.0064; biên mượt & ổn định
+Xóa phông nền,1280×720,MediaPipe,Bật,77.56,18.0,True,0.29,3.81,8.80,12.89,0.00640,ΔM_t=0.0064; biên mượt & ổn định
+Hiệu ứng vùng người (Sketch),640×480,MediaPipe,Bật,158.14,25.0,True,0.09,2.81,3.43,6.32,0.00642,ΔM_t=0.0064; biên mượt & ổn định
+Gắn nhãn dán mặt (Affine 2D),640×480,MediaPipe,Bật,161.93,25.0,True,0.09,5.20,0.89,6.17,0.00178,ΔM_t=0.0018; biên mượt & ổn định

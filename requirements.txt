@@ -1,0 +1,7 @@
+# Danh sách thư viện cho đồ án cuối kỳ môn Xử lý ảnh số (Python 3.10 - 3.12)
+opencv-python>=4.9.0
+numpy>=1.26.0
+mediapipe>=0.10.14
+customtkinter>=5.2.2
+pillow>=10.0.0
+pytest>=8.0.0
