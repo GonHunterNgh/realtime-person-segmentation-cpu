@@ -703,3 +703,104 @@ class TestEvaluateMetrics:
         assert res["tc04"]["l_mean_on"] > res["tc04"]["l_mean_off"]
         assert res["tc04"]["subject_l_std_on"] > res["tc04"]["subject_l_std_off"]
 
+    def test_set_resolution_returns_false_when_reopen_fails(self, monkeypatch):
+        import src.capture as capture_mod
+
+        class _LiveCap:
+            def isOpened(self) -> bool:
+                return True
+
+            def release(self) -> None:
+                pass
+
+        vs = VideoSource(source=0)
+        vs.is_file = False
+        vs.cap = _LiveCap()
+        vs._backend = int(cv2.CAP_ANY)
+        monkeypatch.setattr(capture_mod.sys, "platform", "win32")
+        monkeypatch.setattr(vs, "open", lambda _src=None: False)
+
+        assert vs.set_resolution(1280, 720) is False
+        vs.cap = None
+
+    def test_load_gt_masks_does_not_remap_out_of_range_numbered_mask(self, tmp_path: Path):
+        from evaluate import load_ground_truth_masks
+
+        gt_dir = tmp_path / "gt"
+        gt_dir.mkdir()
+        cv2.imwrite(str(gt_dir / "frame_0049.png"), np.full((60, 80), 255, dtype=np.uint8))
+
+        # Tổng 35 khung -> mask đánh số 49 vượt phạm vi, KHÔNG được ánh xạ nhầm vào frame 0
+        assert load_ground_truth_masks(gt_dir, total_frames=35) == {}
+        # Tổng 50 khung -> giữ đúng chỉ số 49
+        loaded = load_ground_truth_masks(gt_dir, total_frames=50)
+        assert list(loaded.keys()) == [49]
+
+    def test_generate_tc01_preserves_frame_49_gt_index(self, tmp_path: Path):
+        from evaluate import create_sample_video
+        from generate_evidence import generate_tc01_evidence
+
+        vid = tmp_path / "vid50.mp4"
+        create_sample_video(video_path=vid, gt_dir=None, num_frames=50)
+        gt_dir = tmp_path / "gt49"
+        gt_dir.mkdir()
+        cv2.imwrite(str(gt_dir / "frame_0049.png"), np.full((480, 640), 255, dtype=np.uint8))
+
+        res = generate_tc01_evidence(tmp_path / "out", vid, gt_dir=gt_dir)
+        assert res["frame_index"] == 49
+        assert "iou_mediapipe" in res
+
+    def test_generate_all_evidence_does_not_overwrite_caller_gt_dir(self, tmp_path: Path, monkeypatch):
+        import generate_evidence as ge
+
+        custom_gt = tmp_path / "user_gt"
+        custom_gt.mkdir()
+        sentinel = np.full((480, 640), 123, dtype=np.uint8)
+        sentinel_file = custom_gt / "frame_0005.png"
+        cv2.imwrite(str(sentinel_file), sentinel)
+
+        missing_default_vid = tmp_path / "missing_sample.mp4"
+        monkeypatch.setattr(ge, "DEFAULT_VIDEO_PATH", missing_default_vid)
+        monkeypatch.setattr(ge, "DEFAULT_TC02_VIDEO_PATH", tmp_path / "tc02.mp4")
+
+        ge.generate_all_evidence(output_dir=tmp_path / "ev_out", gt_dir=custom_gt)
+
+        # File mặt nạ của người dùng phải còn nguyên nội dung, không bị ghi đè hay xóa
+        assert sentinel_file.exists()
+        reloaded = cv2.imread(str(sentinel_file), cv2.IMREAD_GRAYSCALE)
+        assert reloaded is not None and int(reloaded[0, 0]) == 123
+        assert len(list(custom_gt.glob("*.png"))) == 1
+
+    def test_generate_evidence_rejects_missing_explicit_paths(self, tmp_path: Path):
+        from generate_evidence import generate_tc03_evidence, generate_tc04_evidence
+
+        with pytest.raises(FileNotFoundError):
+            generate_tc03_evidence(tmp_path, tc03_video=tmp_path / "not_found.mp4")
+        with pytest.raises(FileNotFoundError):
+            generate_tc04_evidence(tmp_path, tc04_video=tmp_path / "not_found.jpg")
+
+    def test_generate_tc03_no_face_does_not_substitute_synthetic(self, tmp_path: Path):
+        from generate_evidence import generate_tc03_evidence
+
+        blank_vid = tmp_path / "blank.mp4"
+        writer = cv2.VideoWriter(str(blank_vid), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 480))
+        for _ in range(8):
+            writer.write(np.full((480, 640, 3), 90, dtype=np.uint8))
+        writer.release()
+
+        res = generate_tc03_evidence(tmp_path / "out", tc03_video=blank_vid)
+        assert res["status"] == "no_face_detected"
+        assert res["path"] is None
+        assert not (tmp_path / "out" / "tc03_sticker_tracking.png").exists()
+
+    def test_generate_tc02_handles_short_video(self, tmp_path: Path):
+        from evaluate import create_stationary_tc02_video
+        from generate_evidence import generate_tc02_evidence
+
+        short_vid = tmp_path / "short_4f.mp4"
+        create_stationary_tc02_video(video_path=short_vid, num_frames=4)
+
+        res = generate_tc02_evidence(tmp_path / "out", short_vid, ema_alpha=0.6)
+        assert Path(res["path"]).exists()
+
+

@@ -28,6 +28,7 @@ import math
 import os
 import platform
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -71,6 +72,16 @@ def collect_hardware_info() -> dict[str, str]:
         except Exception:
             pass
 
+    elif sys.platform == "darwin":
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2
+            ).strip()
+            if brand:
+                cpu_name = brand
+        except Exception:
+            pass
+
     ram_str = "N/A"
     if sys.platform.startswith("win"):
         try:
@@ -92,6 +103,14 @@ def collect_hardware_info() -> dict[str, str]:
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
                 ram_gb = stat.ullTotalPhys / (1024 ** 3)
                 ram_str = f"{ram_gb:.1f} GB"
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            mem_bytes = int(
+                subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2).strip()
+            )
+            ram_str = f"{mem_bytes / (1024 ** 3):.1f} GB"
         except Exception:
             pass
     elif hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
@@ -414,11 +433,13 @@ def load_ground_truth_masks(gt_dir: Path, total_frames: int) -> dict[int, np.nda
         match = re.search(r"(\d+)", path.stem)
         if match:
             idx = int(match.group(1))
+            # Chỉ nạp mặt nạ đánh số nằm trong phạm vi khung hình đã đọc;
+            # KHÔNG đẩy mặt nạ đánh số vượt phạm vi sang fallback (tránh gán nhầm vào frame 0).
             if 0 <= idx < total_frames:
                 mask = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
                 if mask is not None:
                     gt_map[idx] = mask
-                continue
+            continue
         fallback_files.append(path)
 
     if not gt_map and fallback_files:
@@ -971,12 +992,12 @@ def main() -> int:
             raise FileNotFoundError(f"Không tìm thấy tệp video: {video_path}")
         gt_dir = Path(args.gt_dir) if args.gt_dir else None
 
-    # 2) Nguồn video ĐỨNG YÊN cho TC-02 (tách riêng khỏi video chuyển động để cô lập nhiễu biên)
+    # 2) Nguồn video ĐỨNG YÊN cho TC-02 (tách riêng độc lập với --video để luôn đo đúng chủ thể đứng yên)
     if args.tc02_video is not None:
         tc02_video_path = Path(args.tc02_video)
         if not tc02_video_path.exists():
             raise FileNotFoundError(f"Không tìm thấy tệp video TC-02: {tc02_video_path}")
-    elif args.video is None:
+    else:
         tc02_video_path = DEFAULT_TC02_VIDEO_PATH
         if args.regenerate or not tc02_video_path.exists():
             print(f"Đang tạo video đứng yên cho TC-02 ({tc02_video_path.name})...")
@@ -984,10 +1005,6 @@ def main() -> int:
                 video_path=tc02_video_path,
                 num_frames=max(50, args.frames),
             )
-    else:
-        # Người dùng truyền video tự quay nhưng không tách riêng --tc02-video
-        tc02_video_path = video_path
-        print("Lưu ý: Chưa truyền --tc02-video, tạm dùng chung --video cho TC-02 (nên dùng clip đứng yên riêng).")
 
     # Đọc đủ số khung hình (tối thiểu 50 để khớp trọn vẹn 20 khung GT của video mẫu)
     eval_frames = max(50, args.frames)

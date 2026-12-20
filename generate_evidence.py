@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 from pathlib import Path
 
 import cv2
@@ -36,16 +37,47 @@ from evaluate import (
     create_sample_video,
     create_stationary_tc02_video,
     load_ground_truth_masks,
-    read_video_frames,
 )
 from src import (
     MaskSegmenter,
+    VideoSource,
     apply_clahe_lab,
     apply_effect,
     build_comparison_grid,
     get_sticker_preset,
     mask_to_bgr,
 )
+
+
+def _read_frames_no_loop(video_path: Path, max_frames: int, size: tuple[int, int]) -> list[np.ndarray]:
+    """Đọc tối đa max_frames khung hình từ tệp video mà KHÔNG tự lặp khi hết tệp."""
+    frames: list[np.ndarray] = []
+    source = VideoSource(source=video_path, size=size, mirror=False, enable_clahe=False, loop_video=False)
+    if not source.open():
+        raise FileNotFoundError(f"Không mở được video minh chứng: {video_path}")
+    try:
+        for _ in range(max_frames):
+            ok, frame = source.read()
+            if not ok or frame is None:
+                break
+            frames.append(frame)
+    finally:
+        source.release()
+    if not frames:
+        raise RuntimeError(f"Video không có khung hình hợp lệ: {video_path}")
+    return frames
+
+
+def _max_gt_frame_index(gt_dir: Path | None) -> int | None:
+    """Tìm chỉ số khung hình lớn nhất trong tên tệp mặt nạ chuẩn (.png) nếu có đánh số."""
+    if gt_dir is None or not gt_dir.exists():
+        return None
+    indices: list[int] = []
+    for path in gt_dir.glob("*.png"):
+        match = re.search(r"(\d+)", path.stem)
+        if match:
+            indices.append(int(match.group(1)))
+    return max(indices) if indices else None
 
 
 DEFAULT_EVIDENCE_DIR = DEFAULT_OUTPUT_DIR / "evidence"
@@ -109,7 +141,13 @@ def generate_tc01_evidence(
     gt_dir: Path | None = None,
 ) -> dict:
     """TC-01: Tạo ảnh đối chứng 2x2 so sánh Cổ điển (MOG2 + HSV/YCrCb) vs MediaPipe."""
-    frames = read_video_frames(video_path, max_frames=35, size=(640, 480))
+    if not video_path.exists():
+        raise FileNotFoundError(f"Không tìm thấy video TC-01: {video_path}")
+
+    # Đọc đủ đến khung hình GT có chỉ số cao nhất (tối thiểu 50 khung) để giữ nguyên chỉ số GT
+    max_gt_idx = _max_gt_frame_index(gt_dir)
+    max_frames = max(50, (max_gt_idx + 1) if max_gt_idx is not None else 50)
+    frames = _read_frames_no_loop(video_path, max_frames=max_frames, size=(640, 480))
     gt_masks = load_ground_truth_masks(gt_dir, len(frames)) if (gt_dir and gt_dir.exists()) else {}
 
     # Chọn 1 khung hình đại diện (ưu tiên khung ở giữa có GT để tính IoU trực tiếp)
@@ -162,6 +200,7 @@ def generate_tc01_evidence(
     )
 
     out_path = output_dir / "tc01_classical_vs_mediapipe.png"
+    output_dir.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), grid)
     metrics["path"] = str(out_path)
     return metrics
@@ -172,8 +211,12 @@ def generate_tc02_evidence(
     tc02_video: Path,
     ema_alpha: float = 0.6,
 ) -> dict:
-    """TC-02: Tạo ảnh đối chứng 2x2 giữa Mặt nạ thô và Mặt nạ tinh chỉnh trên chuỗi đứng yên."""
-    frames = read_video_frames(tc02_video, max_frames=40, size=(640, 480))
+    """TC-02: Tạo ảnh đối chứng 2x2 giữa Mặt nạ thô và Mặt nạ tinh chỉnh (MediaPipe) trên chuỗi đứng yên."""
+    if not tc02_video.exists():
+        raise FileNotFoundError(f"Không tìm thấy video TC-02: {tc02_video}")
+
+    frames = _read_frames_no_loop(tc02_video, max_frames=40, size=(640, 480))
+    start_idx = min(5, max(0, len(frames) - 3))
     seg_off = MaskSegmenter(infer_width=320)
     seg_on = MaskSegmenter(infer_width=320)
 
@@ -193,7 +236,7 @@ def generate_tc02_evidence(
                 ema_alpha=ema_alpha,
                 source_id="ev_tc02_on",
             )
-            if i >= 5:
+            if i >= start_idx:
                 raw_masks.append(raw_m)
                 ref_masks.append(ref_m)
             last_frame = frame
@@ -211,7 +254,7 @@ def generate_tc02_evidence(
 
     grid = build_comparison_grid(last_frame, raw_vis, ref_vis, output_bgr, target_size=(960, 720))
     banner = (
-        f"TC-02 Stationary (alpha={ema_alpha:.2f}): "
+        f"TC-02 MediaPipe Stationary (alpha={ema_alpha:.2f}): "
         f"dM_off={delta_off:.5f} -> dM_on={delta_on:.5f} (-{reduction_pct:.1f}%)"
     )
     cv2.rectangle(grid, (0, grid.shape[0] - 32), (grid.shape[1], grid.shape[0]), (20, 20, 20), -1)
@@ -227,6 +270,7 @@ def generate_tc02_evidence(
     )
 
     out_path = output_dir / "tc02_raw_vs_refined.png"
+    output_dir.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), grid)
     return {
         "path": str(out_path),
@@ -266,11 +310,18 @@ def generate_tc03_evidence(
     seg = MaskSegmenter(infer_width=320)
     tiles: list[tuple[np.ndarray, str]] = []
     pose_metrics: list[dict] = []
+    missing_poses: list[str] = []
+    inspected_frames = 0
+    is_synthetic = tc03_video is None
 
     try:
-        if tc03_video is not None and tc03_video.exists():
-            # Tự động lọc 4 khung hình đại diện từ video quay thật của nhóm
-            frames = read_video_frames(tc03_video, max_frames=180, size=(640, 480))
+        if tc03_video is not None:
+            if not tc03_video.exists():
+                raise FileNotFoundError(f"Không tìm thấy video TC-03: {tc03_video}")
+
+            # Chỉ lọc từ video người dùng cung cấp (tối đa 180 khung đầu), KHÔNG thay bằng ảnh tổng hợp
+            frames = _read_frames_no_loop(tc03_video, max_frames=180, size=(640, 480))
+            inspected_frames = len(frames)
             detected_samples = []
             for idx, frame in enumerate(frames):
                 raw_m, _, fp = seg.segment(frame, roi="face", method="mediapipe", refine=False, source_id="ev_tc03")
@@ -278,34 +329,64 @@ def generate_tc03_evidence(
                     theta, eye_dist = _face_pose_stats(fp)
                     detected_samples.append((idx, frame, raw_m, fp, theta, eye_dist))
 
-            if detected_samples:
-                straight = min(detected_samples, key=lambda x: abs(x[4]))
-                tilt_left = min(detected_samples, key=lambda x: x[4])
-                tilt_right = max(detected_samples, key=lambda x: x[4])
-                nearest = max(detected_samples, key=lambda x: x[5])
-                chosen = [
-                    ("1. Thang mat", straight),
-                    ("2. Nghieng trai", tilt_left),
-                    ("3. Nghieng phai", tilt_right),
-                    ("4. Gan camera", nearest),
-                ]
-                for prefix, (idx, frame, raw_m, fp, theta, eye_dist) in chosen:
-                    vis = apply_effect(
-                        frame,
-                        raw_m,
-                        "face_sticker",
-                        intensity=0.7,
-                        face_points=fp,
-                        sticker_image=sticker_img,
-                        sticker_scale=st_scale,
-                        sticker_offset_y=st_offset_y,
-                    )
-                    label = f"{prefix} (theta={theta:+.1f} deg, d={eye_dist:.0f}px)"
-                    tiles.append((vis, label))
-                    pose_metrics.append({"pose": prefix, "theta_deg": theta, "eye_dist_px": eye_dist, "frame": idx})
+            if not detected_samples:
+                return {
+                    "path": None,
+                    "status": "no_face_detected",
+                    "sticker": st_path.name,
+                    "source": tc03_video.name,
+                    "inspected_frames": inspected_frames,
+                    "poses": [],
+                    "missing_poses": ["thẳng mặt", "nghiêng trái", "nghiêng phải", "gần camera"],
+                }
 
-        if not tiles:
-            # Chế độ mẫu tổng hợp chuẩn hóa 4 tư thế: thẳng, nghiêng trái, nghiêng phải, gần hơn 1.25x
+            straight = min(detected_samples, key=lambda x: abs(x[4]))
+            tilt_left = min(detected_samples, key=lambda x: x[4])
+            tilt_right = max(detected_samples, key=lambda x: x[4])
+            nearest = max(detected_samples, key=lambda x: x[5])
+
+            # Kiểm tra độ phủ tư thế thực tế thay vì dán nhãn 4 tư thế dù khung hình trùng lặp
+            has_left = tilt_left[4] <= -4.0 and tilt_left[0] != straight[0]
+            has_right = tilt_right[4] >= 4.0 and tilt_right[0] != straight[0]
+            has_near = (nearest[5] / max(straight[5], 1e-5)) >= 1.10 and nearest[0] != straight[0]
+            if not has_left:
+                missing_poses.append("nghiêng trái")
+            if not has_right:
+                missing_poses.append("nghiêng phải")
+            if not has_near:
+                missing_poses.append("gần camera")
+
+            chosen = [
+                ("1. Thang mat", straight, True),
+                ("2. Nghieng trai", tilt_left, has_left),
+                ("3. Nghieng phai", tilt_right, has_right),
+                ("4. Gan camera", nearest, has_near),
+            ]
+            for prefix, (idx, frame, raw_m, fp, theta, eye_dist), covered in chosen:
+                vis = apply_effect(
+                    frame,
+                    raw_m,
+                    "face_sticker",
+                    intensity=0.7,
+                    face_points=fp,
+                    sticker_image=sticker_img,
+                    sticker_scale=st_scale,
+                    sticker_offset_y=st_offset_y,
+                )
+                suffix = "" if covered else " [thieu]"
+                label = f"{prefix}{suffix} (#{idx}, {theta:+.1f} deg, d={eye_dist:.0f}px)"
+                tiles.append((vis, label))
+                pose_metrics.append(
+                    {
+                        "pose": prefix,
+                        "theta_deg": theta,
+                        "eye_dist_px": eye_dist,
+                        "frame": idx,
+                        "covered": covered,
+                    }
+                )
+        else:
+            # Chế độ mẫu tổng hợp (chỉ dùng khi tc03_video is None): 4 tư thế chuẩn hóa
             bg = _make_demo_room_bg(640, 480)
             specs = [
                 ("1. Thang mat", 0.0, 1.0),
@@ -313,6 +394,7 @@ def generate_tc03_evidence(
                 ("3. Nghieng phai", -16.0, 1.0),
                 ("4. Gan hon (1.25x)", 0.0, 1.25),
             ]
+            inspected_frames = len(specs)
             for prefix, tilt_deg, scale in specs:
                 frame, _ = _draw_synthetic_person(
                     bg, center_x=320, center_y=240, tilt_deg=tilt_deg, person_scale=scale
@@ -331,14 +413,23 @@ def generate_tc03_evidence(
                 )
                 label = f"{prefix} (theta={theta:+.1f} deg, d={eye_dist:.0f}px)"
                 tiles.append((vis, label))
-                pose_metrics.append({"pose": prefix, "theta_deg": theta, "eye_dist_px": eye_dist})
+                pose_metrics.append({"pose": prefix, "theta_deg": theta, "eye_dist_px": eye_dist, "covered": True})
     finally:
         seg.close()
 
     grid = _compose_2x2(tiles)
     out_path = output_dir / "tc03_sticker_tracking.png"
+    output_dir.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), grid)
-    return {"path": str(out_path), "sticker": st_path.name, "poses": pose_metrics}
+    return {
+        "path": str(out_path),
+        "status": "ok" if not missing_poses else "partial_poses",
+        "sticker": st_path.name,
+        "synthetic": is_synthetic,
+        "inspected_frames": inspected_frames,
+        "poses": pose_metrics,
+        "missing_poses": missing_poses,
+    }
 
 
 def _make_lowlight_backlit_sample() -> tuple[np.ndarray, np.ndarray]:
@@ -376,14 +467,16 @@ def generate_tc04_evidence(
     so sánh cả độ tương phản kênh L lẫn chất lượng mặt nạ tách người.
     """
     gt_mask: np.ndarray | None = None
-    if tc04_video is not None and tc04_video.exists():
+    if tc04_video is not None:
+        if not tc04_video.exists():
+            raise FileNotFoundError(f"Không tìm thấy nguồn TC-04: {tc04_video}")
         if tc04_video.suffix.lower() in {".png", ".jpg", ".jpeg", ".bmp", ".webp"}:
             img = cv2.imread(str(tc04_video), cv2.IMREAD_COLOR)
             if img is None:
                 raise FileNotFoundError(f"Không đọc được ảnh TC-04: {tc04_video}")
             dark_frame = cv2.resize(img, (640, 480), interpolation=cv2.INTER_AREA)
         else:
-            frames = read_video_frames(tc04_video, max_frames=20, size=(640, 480))
+            frames = _read_frames_no_loop(tc04_video, max_frames=20, size=(640, 480))
             dark_frame = frames[len(frames) // 2]
     else:
         dark_frame, gt_mask = _make_lowlight_backlit_sample()
@@ -437,6 +530,7 @@ def generate_tc04_evidence(
     )
 
     out_path = output_dir / "tc04_lowlight_clahe.png"
+    output_dir.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_path), grid)
     metrics["path"] = str(out_path)
     return metrics
@@ -456,22 +550,52 @@ def generate_all_evidence(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Tự sinh video mẫu nếu người dùng chưa truyền video quay thật
+    # Tự sinh video mẫu nếu người dùng chưa truyền video quay thật.
+    # Lưu ý: KHÔNG bao giờ ghi đè thư mục gt_dir do người dùng truyền tường minh (--gt-dir).
+    caller_supplied_gt = gt_dir is not None
     if tc01_video is None:
         tc01_video = DEFAULT_VIDEO_PATH
-        gt_dir = gt_dir if gt_dir is not None else DEFAULT_GT_DIR
-        if not tc01_video.exists() or (gt_dir == DEFAULT_GT_DIR and not any(gt_dir.glob("*.png"))):
-            create_sample_video(video_path=tc01_video, gt_dir=gt_dir, num_frames=50)
+        gt_dir = gt_dir if caller_supplied_gt else DEFAULT_GT_DIR
+        if not tc01_video.exists() or (not caller_supplied_gt and not any(gt_dir.glob("*.png"))):
+            create_sample_video(
+                video_path=tc01_video,
+                gt_dir=None if caller_supplied_gt else gt_dir,
+                num_frames=50,
+            )
+    elif not tc01_video.exists():
+        raise FileNotFoundError(f"Không tìm thấy video TC-01: {tc01_video}")
 
     if tc02_video is None:
         tc02_video = DEFAULT_TC02_VIDEO_PATH
         if not tc02_video.exists():
             create_stationary_tc02_video(video_path=tc02_video, num_frames=50)
+    elif not tc02_video.exists():
+        raise FileNotFoundError(f"Không tìm thấy video TC-02: {tc02_video}")
 
     tc01 = generate_tc01_evidence(out_dir, tc01_video, gt_dir=gt_dir)
     tc02 = generate_tc02_evidence(out_dir, tc02_video, ema_alpha=ema_alpha)
     tc03 = generate_tc03_evidence(out_dir, tc03_video=tc03_video, sticker_path=sticker_path)
     tc04 = generate_tc04_evidence(out_dir, tc04_video=tc04_video)
+
+    if tc03.get("status") == "no_face_detected":
+        tc03_file_cell = "*(không xuất ảnh)*"
+        tc03_desc = (
+            f"Không phát hiện được khuôn mặt trong `{tc03.get('source', '')}` "
+            f"(đã quét {tc03.get('inspected_frames', 0)} khung đầu)"
+        )
+    else:
+        tc03_file_cell = "`tc03_sticker_tracking.png`"
+        missing = tc03.get("missing_poses") or []
+        if missing:
+            tc03_desc = (
+                f"Nhãn dán `{tc03['sticker']}` (quét {tc03.get('inspected_frames', 0)} khung đầu; "
+                f"thiếu tư thế: {', '.join(missing)})"
+            )
+        else:
+            tc03_desc = (
+                f"Nhãn dán `{tc03['sticker']}` bám đủ 4 tư thế "
+                f"(thẳng / nghiêng trái / nghiêng phải / phóng to; quét {tc03.get('inspected_frames', 0)} khung)"
+            )
 
     summary_lines = [
         "# Ảnh minh chứng thực nghiệm (TC-01 .. TC-04)",
@@ -486,9 +610,8 @@ def generate_all_evidence(
         )
         + " |",
         f"| **TC-02** | `tc02_raw_vs_refined.png` | "
-        f"Chuỗi đứng yên ($\\alpha={tc02['ema_alpha']:.2f}$): $\\Delta M_t$ giảm từ `{tc02['delta_off']:.5f}` xuống `{tc02['delta_on']:.5f}` (**-{tc02['reduction_pct']:.1f}%**) |",
-        f"| **TC-03** | `tc03_sticker_tracking.png` | "
-        f"Nhãn dán `{tc03['sticker']}` bám theo 4 tư thế (thẳng / nghiêng trái / nghiêng phải / phóng to) |",
+        f"MediaPipe — chuỗi đứng yên ($\\alpha={tc02['ema_alpha']:.2f}$): $\\Delta M_t$ giảm từ `{tc02['delta_off']:.5f}` xuống `{tc02['delta_on']:.5f}` (**-{tc02['reduction_pct']:.1f}%**) |",
+        f"| **TC-03** | {tc03_file_cell} | {tc03_desc} |",
         f"| **TC-04** | `tc04_lowlight_clahe.png` | "
         f"Độ sáng trung bình kênh L: `{tc04['l_mean_off']:.1f}` → `{tc04['l_mean_on']:.1f}`; "
         f"tương phản vùng tối (`FG_std`): `{tc04['subject_l_std_off']:.1f}` → `{tc04['subject_l_std_on']:.1f}`"
@@ -507,9 +630,9 @@ def generate_all_evidence(
     summary_path = out_dir / "evidence_summary.md"
     summary_path.write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
 
-    print("Đã xuất đủ 4 ảnh minh chứng đối chứng 2×2:")
+    print("Đã hoàn tất tạo minh chứng đối chứng 2×2 (TC-01..TC-04):")
     for key, res in (("TC-01", tc01), ("TC-02", tc02), ("TC-03", tc03), ("TC-04", tc04)):
-        print(f"  - {key}: {res['path']}")
+        print(f"  - {key}: {res.get('path') or res.get('status')}")
     print(f"  - Summary: {summary_path}")
 
     return {"tc01": tc01, "tc02": tc02, "tc03": tc03, "tc04": tc04, "summary": str(summary_path)}

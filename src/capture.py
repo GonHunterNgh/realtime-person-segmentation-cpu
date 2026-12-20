@@ -154,20 +154,23 @@ class VideoSource:
         """Kiểm tra nguồn video có đang mở sẵn sàng đọc khung hình không."""
         return self.cap is not None and self.cap.isOpened()
 
-    def set_resolution(self, width: int, height: int) -> None:
-        """Đổi độ phân giải đầu ra (ví dụ 640x480 hoặc 1280x720)."""
+    def set_resolution(self, width: int, height: int) -> bool:
+        """
+        Đổi độ phân giải đầu ra (ví dụ 640x480 hoặc 1280x720).
+        Trả về True nếu đổi thành công, False nếu mở lại webcam thất bại.
+        """
         self.size = (int(width), int(height))
         if self.cap is not None and self.cap.isOpened() and not self.is_file:
             # Trên Windows với backend không phải DirectShow (ví dụ MSMF), mở lại capture
             # để driver cấp lại bộ đệm đúng stride, tránh lỗi cv2.error (_step >= minstep).
             if sys.platform.startswith("win") and self._backend != getattr(cv2, "CAP_DSHOW", None):
-                self.open(self.source)
-            else:
-                try:
-                    self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
-                    self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
-                except cv2.error:
-                    pass
+                return self.open(self.source)
+            try:
+                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
+                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+            except cv2.error:
+                return False
+        return True
 
     def read(self) -> tuple[bool, np.ndarray | None]:
         """
