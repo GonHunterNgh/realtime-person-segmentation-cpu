@@ -68,16 +68,28 @@ def _read_frames_no_loop(video_path: Path, max_frames: int, size: tuple[int, int
     return frames
 
 
-def _max_gt_frame_index(gt_dir: Path | None) -> int | None:
-    """Tìm chỉ số khung hình lớn nhất trong tên tệp mặt nạ chuẩn (.png) nếu có đánh số."""
+def _list_numbered_gt_files(gt_dir: Path | None) -> dict[int, Path]:
+    """Lập bảng {chỉ_số_khung: đường_dẫn_png} cho các mặt nạ chuẩn có đánh số (chưa đọc ảnh vào RAM)."""
     if gt_dir is None or not gt_dir.exists():
-        return None
-    indices: list[int] = []
-    for path in gt_dir.glob("*.png"):
+        return {}
+    numbered: dict[int, Path] = {}
+    for path in sorted(gt_dir.glob("*.png")):
         match = re.search(r"(\d+)", path.stem)
         if match:
-            indices.append(int(match.group(1)))
-    return max(indices) if indices else None
+            numbered[int(match.group(1))] = path
+    return numbered
+
+
+def _probe_frame_count(video_path: Path) -> int:
+    """Ước lượng nhanh tổng số khung hình từ metadata video (0 nếu không xác định được)."""
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return 0
+    try:
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        return max(0, count)
+    finally:
+        cap.release()
 
 
 DEFAULT_EVIDENCE_DIR = DEFAULT_OUTPUT_DIR / "evidence"
@@ -140,46 +152,96 @@ def generate_tc01_evidence(
     video_path: Path,
     gt_dir: Path | None = None,
 ) -> dict:
-    """TC-01: Tạo ảnh đối chứng 2x2 so sánh Cổ điển (MOG2 + HSV/YCrCb) vs MediaPipe."""
+    """
+    TC-01: Tạo ảnh đối chứng 2x2 so sánh Cổ điển (MOG2 + HSV/YCrCb) vs MediaPipe.
+    Đọc cuốn chiếu từng khung hình (streaming) thay vì giữ toàn bộ khung vào RAM,
+    đảm bảo an toàn bộ nhớ ngay cả khi chỉ số mặt nạ GT rất lớn.
+    """
     if not video_path.exists():
         raise FileNotFoundError(f"Không tìm thấy video TC-01: {video_path}")
 
-    # Đọc đủ đến khung hình GT có chỉ số cao nhất (tối thiểu 50 khung) để giữ nguyên chỉ số GT
-    max_gt_idx = _max_gt_frame_index(gt_dir)
-    max_frames = max(50, (max_gt_idx + 1) if max_gt_idx is not None else 50)
-    frames = _read_frames_no_loop(video_path, max_frames=max_frames, size=(640, 480))
-    gt_masks = load_ground_truth_masks(gt_dir, len(frames)) if (gt_dir and gt_dir.exists()) else {}
-
-    # Chọn 1 khung hình đại diện (ưu tiên khung ở giữa có GT để tính IoU trực tiếp)
-    if gt_masks:
-        sorted_gt = sorted(gt_masks.keys())
-        target_idx = sorted_gt[len(sorted_gt) // 2]
-    else:
-        target_idx = min(len(frames) - 1, max(0, len(frames) // 2))
-
-    seg_cls = MaskSegmenter(infer_width=320)
-    seg_mp = MaskSegmenter(infer_width=320)
+    numbered_gt = _list_numbered_gt_files(gt_dir)
+    target_idx: int | None = None
+    gt_mask: np.ndarray | None = None
+    frame: np.ndarray | None = None
     cls_mask = np.zeros((480, 640), dtype=np.float32)
     mp_mask = np.zeros((480, 640), dtype=np.float32)
-    try:
-        for i in range(target_idx + 1):
-            _, cls_mask, _ = seg_cls.segment(
-                frames[i], roi="person", method="classical", refine=True, source_id="ev_tc01_cls"
-            )
-            _, mp_mask, _ = seg_mp.segment(
-                frames[i], roi="person", method="mediapipe", refine=True, source_id="ev_tc01_mp"
-            )
-    finally:
-        seg_cls.close()
-        seg_mp.close()
 
-    frame = frames[target_idx]
+    if numbered_gt:
+        # Ưu tiên chọn chỉ số GT ở giữa nằm trong độ dài clip (nếu metadata đọc được)
+        est_total = _probe_frame_count(video_path)
+        candidates = sorted(idx for idx in numbered_gt if est_total <= 0 or idx < est_total)
+        if not candidates:
+            candidates = sorted(numbered_gt.keys())
+        desired_idx = candidates[len(candidates) // 2]
+
+        # Đọc cuốn chiếu tới desired_idx, chỉ giữ lại đúng 1 khung ảnh & cặp mặt nạ đích trong RAM
+        source = VideoSource(source=video_path, size=(640, 480), mirror=False, enable_clahe=False, loop_video=False)
+        if not source.open():
+            raise FileNotFoundError(f"Không mở được video minh chứng: {video_path}")
+        seg_cls = MaskSegmenter(infer_width=320)
+        seg_mp = MaskSegmenter(infer_width=320)
+        last_gt_hit: tuple[int, np.ndarray, np.ndarray, np.ndarray] | None = None
+        last_seen: tuple[int, np.ndarray, np.ndarray, np.ndarray] | None = None
+        try:
+            for i in range(desired_idx + 1):
+                ok, cur_frame = source.read()
+                if not ok or cur_frame is None:
+                    break
+                _, cur_cls, _ = seg_cls.segment(
+                    cur_frame, roi="person", method="classical", refine=True, source_id="ev_tc01_cls"
+                )
+                _, cur_mp, _ = seg_mp.segment(
+                    cur_frame, roi="person", method="mediapipe", refine=True, source_id="ev_tc01_mp"
+                )
+                last_seen = (i, cur_frame, cur_cls, cur_mp)
+                if i in numbered_gt:
+                    last_gt_hit = last_seen
+                if i == desired_idx:
+                    break
+        finally:
+            source.release()
+            seg_cls.close()
+            seg_mp.close()
+
+        chosen_hit = last_gt_hit if last_gt_hit is not None else last_seen
+        if chosen_hit is None:
+            raise RuntimeError(f"Video không có khung hình hợp lệ: {video_path}")
+        target_idx, frame, cls_mask, mp_mask = chosen_hit
+        if target_idx in numbered_gt:
+            gt_mask = cv2.imread(str(numbered_gt[target_idx]), cv2.IMREAD_GRAYSCALE)
+    else:
+        # Không có GT đánh số: chỉ đọc tối đa 50 khung ngắn rồi chọn khung giữa
+        frames = _read_frames_no_loop(video_path, max_frames=50, size=(640, 480))
+        gt_masks = load_ground_truth_masks(gt_dir, len(frames)) if (gt_dir and gt_dir.exists()) else {}
+        if gt_masks:
+            sorted_gt = sorted(gt_masks.keys())
+            target_idx = sorted_gt[len(sorted_gt) // 2]
+            gt_mask = gt_masks[target_idx]
+        else:
+            target_idx = min(len(frames) - 1, max(0, len(frames) // 2))
+
+        seg_cls = MaskSegmenter(infer_width=320)
+        seg_mp = MaskSegmenter(infer_width=320)
+        try:
+            for i in range(target_idx + 1):
+                _, cls_mask, _ = seg_cls.segment(
+                    frames[i], roi="person", method="classical", refine=True, source_id="ev_tc01_cls"
+                )
+                _, mp_mask, _ = seg_mp.segment(
+                    frames[i], roi="person", method="mediapipe", refine=True, source_id="ev_tc01_mp"
+                )
+        finally:
+            seg_cls.close()
+            seg_mp.close()
+        frame = frames[target_idx]
+
     cls_iou_txt = ""
     mp_iou_txt = ""
     metrics: dict = {"frame_index": target_idx}
 
-    if target_idx in gt_masks:
-        gt = gt_masks[target_idx]
+    if gt_mask is not None:
+        gt = gt_mask
         if gt.shape[:2] != frame.shape[:2]:
             gt = cv2.resize(gt, (frame.shape[1], frame.shape[0]), interpolation=cv2.INTER_NEAREST)
         iou_cls = compute_iou(cls_mask, gt)
@@ -329,7 +391,11 @@ def generate_tc03_evidence(
                     theta, eye_dist = _face_pose_stats(fp)
                     detected_samples.append((idx, frame, raw_m, fp, theta, eye_dist))
 
+            out_path = output_dir / "tc03_sticker_tracking.png"
             if not detected_samples:
+                # Xóa ảnh cũ (nếu còn từ lần chạy trước) để không gây hiểu nhầm cho lần chạy không có mặt
+                if out_path.exists():
+                    out_path.unlink()
                 return {
                     "path": None,
                     "status": "no_face_detected",
@@ -340,15 +406,26 @@ def generate_tc03_evidence(
                     "missing_poses": ["thẳng mặt", "nghiêng trái", "nghiêng phải", "gần camera"],
                 }
 
-            straight = min(detected_samples, key=lambda x: abs(x[4]))
+            # Chọn tư thế thẳng mặt theo ngưỡng góc trung lập |theta| <= 8°; trong nhóm thẳng mặt,
+            # ưu tiên khung ở xa hơn (khoảng cách mắt nhỏ hơn) để không làm ẩn khung "gần camera".
+            neutral_samples = [s for s in detected_samples if abs(s[4]) <= 8.0]
+            has_straight = len(neutral_samples) > 0
+            if has_straight:
+                straight = min(neutral_samples, key=lambda x: (x[5], abs(x[4])))
+            else:
+                straight = min(detected_samples, key=lambda x: abs(x[4]))
+
             tilt_left = min(detected_samples, key=lambda x: x[4])
             tilt_right = max(detected_samples, key=lambda x: x[4])
             nearest = max(detected_samples, key=lambda x: x[5])
 
-            # Kiểm tra độ phủ tư thế thực tế thay vì dán nhãn 4 tư thế dù khung hình trùng lặp
+            # Kiểm tra độ phủ thực tế cho đủ cả 4 tư thế (kể cả thẳng mặt)
             has_left = tilt_left[4] <= -4.0 and tilt_left[0] != straight[0]
             has_right = tilt_right[4] >= 4.0 and tilt_right[0] != straight[0]
-            has_near = (nearest[5] / max(straight[5], 1e-5)) >= 1.10 and nearest[0] != straight[0]
+            far_baseline = straight if has_straight else min(detected_samples, key=lambda x: x[5])
+            has_near = (nearest[5] / max(far_baseline[5], 1e-5)) >= 1.10 and nearest[0] != far_baseline[0]
+            if not has_straight:
+                missing_poses.append("thẳng mặt")
             if not has_left:
                 missing_poses.append("nghiêng trái")
             if not has_right:
@@ -357,7 +434,7 @@ def generate_tc03_evidence(
                 missing_poses.append("gần camera")
 
             chosen = [
-                ("1. Thang mat", straight, True),
+                ("1. Thang mat", straight, has_straight),
                 ("2. Nghieng trai", tilt_left, has_left),
                 ("3. Nghieng phai", tilt_right, has_right),
                 ("4. Gan camera", nearest, has_near),

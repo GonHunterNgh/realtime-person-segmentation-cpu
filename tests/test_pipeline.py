@@ -803,4 +803,69 @@ class TestEvaluateMetrics:
         res = generate_tc02_evidence(tmp_path / "out", short_vid, ema_alpha=0.6)
         assert Path(res["path"]).exists()
 
+    def test_read_video_frames_no_loop_by_default_and_max_gt_index(self, tmp_path: Path):
+        from evaluate import create_sample_video, get_max_gt_frame_index, read_video_frames
+
+        vid = tmp_path / "clip12.mp4"
+        create_sample_video(video_path=vid, gt_dir=None, num_frames=12)
+        # Yêu cầu đọc tối đa 50 khung nhưng video chỉ có 12 khung -> không được lặp vòng
+        frames = read_video_frames(vid, max_frames=50, size=(640, 480))
+        assert len(frames) == 12
+
+        gt_dir = tmp_path / "gt60"
+        gt_dir.mkdir()
+        cv2.imwrite(str(gt_dir / "frame_0060.png"), np.full((60, 80), 255, dtype=np.uint8))
+        assert get_max_gt_frame_index(gt_dir) == 60
+
+    def test_generate_tc03_removes_stale_image_on_no_face(self, tmp_path: Path):
+        from generate_evidence import generate_tc03_evidence
+
+        out_dir = tmp_path / "out"
+        out_dir.mkdir()
+        stale_png = out_dir / "tc03_sticker_tracking.png"
+        cv2.imwrite(str(stale_png), np.zeros((10, 10, 3), dtype=np.uint8))
+        assert stale_png.exists()
+
+        blank_vid = tmp_path / "blank.mp4"
+        writer = cv2.VideoWriter(str(blank_vid), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 480))
+        for _ in range(6):
+            writer.write(np.full((480, 640, 3), 80, dtype=np.uint8))
+        writer.release()
+
+        res = generate_tc03_evidence(out_dir, tc03_video=blank_vid)
+        assert res["status"] == "no_face_detected"
+        assert not stale_png.exists()
+
+    def test_generate_tc03_validates_straight_and_order_independent_near_pose(self, tmp_path: Path):
+        from evaluate import _draw_synthetic_person, _make_demo_room_bg
+        from generate_evidence import generate_tc03_evidence
+
+        bg = _make_demo_room_bg(640, 480)
+
+        # Trường hợp 1: Khung thẳng mặt GẦN (1.25x) xuất hiện TRƯỚC khung thẳng mặt XA (1.0x)
+        # -> vẫn phải nhận diện đủ tư thế gần camera (không phụ thuộc thứ tự khung hình).
+        vid_order = tmp_path / "near_first.mp4"
+        w1 = cv2.VideoWriter(str(vid_order), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 480))
+        for tilt_deg, scale in [(0.0, 1.25), (0.0, 1.0), (16.0, 1.0), (-16.0, 1.0)]:
+            frame, _ = _draw_synthetic_person(bg, 320, 240, tilt_deg=tilt_deg, person_scale=scale)
+            w1.write(frame)
+        w1.release()
+
+        res_order = generate_tc03_evidence(tmp_path / "out1", tc03_video=vid_order)
+        assert res_order["status"] == "ok"
+        assert res_order["missing_poses"] == []
+
+        # Trường hợp 2: Mọi khung đều nghiêng đầu mạnh (18°) -> phải báo thiếu "thẳng mặt".
+        vid_tilted = tmp_path / "all_tilted.mp4"
+        w2 = cv2.VideoWriter(str(vid_tilted), cv2.VideoWriter_fourcc(*"mp4v"), 15.0, (640, 480))
+        for _ in range(4):
+            frame, _ = _draw_synthetic_person(bg, 320, 240, tilt_deg=18.0, person_scale=1.0)
+            w2.write(frame)
+        w2.release()
+
+        res_tilted = generate_tc03_evidence(tmp_path / "out2", tc03_video=vid_tilted)
+        assert "thẳng mặt" in res_tilted["missing_poses"]
+        assert res_tilted["poses"][0]["covered"] is False
+
+
 
