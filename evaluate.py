@@ -452,10 +452,27 @@ def load_ground_truth_masks(gt_dir: Path, total_frames: int) -> dict[int, np.nda
     return gt_map
 
 
-def read_video_frames(video_path: Path, max_frames: int, size: tuple[int, int]) -> list[np.ndarray]:
-    """Đọc danh sách tối đa max_frames khung hình từ tệp video ở kích thước size (không lật gương)."""
+def get_max_gt_frame_index(gt_dir: Path | None) -> int | None:
+    """Tìm chỉ số khung hình lớn nhất trong tên tệp mặt nạ chuẩn (.png) có đánh số."""
+    if gt_dir is None or not gt_dir.exists():
+        return None
+    indices: list[int] = []
+    for path in gt_dir.glob("*.png"):
+        match = re.search(r"(\d+)", path.stem)
+        if match:
+            indices.append(int(match.group(1)))
+    return max(indices) if indices else None
+
+
+def read_video_frames(
+    video_path: Path,
+    max_frames: int,
+    size: tuple[int, int],
+    loop_video: bool = False,
+) -> list[np.ndarray]:
+    """Đọc tối đa max_frames khung hình từ tệp video ở kích thước size (mặc định KHÔNG lặp vòng)."""
     frames: list[np.ndarray] = []
-    source = VideoSource(source=video_path, size=size, mirror=False, enable_clahe=False, loop_video=True)
+    source = VideoSource(source=video_path, size=size, mirror=False, enable_clahe=False, loop_video=loop_video)
     if not source.open():
         raise FileNotFoundError(f"Không mở được video kiểm thử: {video_path}")
     try:
@@ -1006,13 +1023,16 @@ def main() -> int:
                 num_frames=max(50, args.frames),
             )
 
-    # Đọc đủ số khung hình (tối thiểu 50 để khớp trọn vẹn 20 khung GT của video mẫu)
-    eval_frames = max(50, args.frames)
-    frames_480p = read_video_frames(video_path, max_frames=eval_frames, size=(640, 480))
+    # Đọc đủ số khung hình tới chỉ số mặt nạ GT lớn nhất (tối thiểu 50) và KHÔNG lặp vòng
+    # để chỉ số GT luôn khớp đúng khung hình thật của clip.
+    max_gt_idx = get_max_gt_frame_index(gt_dir)
+    eval_frames = max(50, args.frames, (max_gt_idx + 1) if max_gt_idx is not None else 0)
+    frames_480p = read_video_frames(video_path, max_frames=eval_frames, size=(640, 480), loop_video=False)
+    tc02_limit = max(50, args.frames)
     tc02_frames = (
-        frames_480p
+        frames_480p[:tc02_limit]
         if tc02_video_path == video_path
-        else read_video_frames(tc02_video_path, max_frames=eval_frames, size=(640, 480))
+        else read_video_frames(tc02_video_path, max_frames=tc02_limit, size=(640, 480), loop_video=False)
     )
     gt_masks = load_ground_truth_masks(gt_dir, len(frames_480p)) if (gt_dir and gt_dir.exists()) else {}
 
