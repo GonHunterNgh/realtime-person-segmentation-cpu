@@ -5,7 +5,7 @@
 Ứng dụng chạy hoàn toàn cục bộ trên **CPU** bằng Python, cho phép tách vùng quan tâm (**Khuôn mặt / Người / Hậu cảnh**), đối chứng trực tiếp giữa nhánh **MediaPipe** và nhánh **Cổ điển**, bật/tắt chuỗi **tinh chỉnh mặt nạ** (Hình thái học -> Làm mượt biên -> Ổn định thời gian EMA), phủ **11 hiệu ứng / ảnh nền / nhãn dán 2D** và quan sát song song ở chế độ đối chứng **2×2**.
 
 - **Chỉ tiêu hiệu năng CPU theo đề cương:** đạt tối thiểu **25 FPS** ở `640×480` và tối thiểu **18 FPS** ở `1280×720`.
-- **Thực đo trên máy thử nghiệm (CPU):** đạt **112–171 FPS** ở `640×480` và **77.7 FPS** ở `1280×720` (`bg_blur` + tinh chỉnh).
+- **Thực đo trên máy Windows (CPU AMD Ryzen 9 7945HX, 31.7 GB RAM):** đạt **30.4–86.5 FPS** ở `640×480` và **28.1 FPS** ở `1280×720` (`bg_blur` + tinh chỉnh).
 
 ---
 
@@ -14,15 +14,16 @@
 ```text
 03_Tieu_Luan_Cuoi_Ky_App/
 ├── main.py                  # Giao diện CustomTkinter 2 cột (đúng Hình 3.3)
-├── evaluate.py              # Script thực nghiệm Phần 4 (TC-01 IoU, TC-02 ΔM_t, TC-05 Bảng 4.2)
+├── evaluate.py              # Script thực nghiệm Phần 4 (TC-01 IoU, TC-02 đứng yên ΔM_t, TC-05 Bảng 4.2)
+├── generate_evidence.py     # Xuất bộ ảnh đối chứng 2×2 cho TC-01..TC-04 vào outputs/evidence/
 ├── requirements.txt         # Danh sách thư viện Python cần cài
 ├── README.md                # Tài liệu chạy chương trình & bản đồ đọc code ôn vấn đáp
 ├── src/
 │   ├── __init__.py          # Gom toàn bộ hàm/lớp lõi để import gọn
-│   ├── capture.py           # Module 1: Đọc webcam/video, mirror, resize, CLAHE trên kênh L (LAB)
+│   ├── capture.py           # Module 1: Đọc webcam/video (ưu tiên CAP_DSHOW trên Windows), mirror, resize, CLAHE kênh L (LAB)
 │   ├── segmentation.py      # Module 2: Tách vùng ROI (MediaPipe / Cổ điển) + chuỗi tinh chỉnh Mask
 │   ├── effects.py           # Module 3: 11 hiệu ứng theo 3 ROI + dán nhãn PNG Affine 2D
-│   └── compositor.py        # Module 4: Alpha Blending, khung đối chứng 2×2, FPSCounter, lưu ảnh
+│   └── compositor.py        # Module 4: Alpha Blending (cv2.blendLinear), khung đối chứng 2×2, FPSCounter, lưu ảnh
 ├── assets/
 │   ├── models/              # Mô hình MediaPipe Tasks (.tflite / .task) chạy offline trên CPU
 │   ├── bg_office.jpg        # Ảnh nền mẫu văn phòng (1280×720)
@@ -30,10 +31,11 @@
 │   ├── glasses.png          # Nhãn dán kính râm (PNG có kênh alpha)
 │   ├── cat_ears.png         # Nhãn dán tai mèo (PNG có kênh alpha)
 │   ├── mustache.png         # Nhãn dán ria mép (PNG có kênh alpha)
-│   └── sample_test.mp4      # Video mẫu tự sinh khi chạy evaluate.py hoặc main.py --demo
-├── outputs/                 # Ảnh chụp từ giao diện, mặt nạ GT mẫu và bảng benchmark (.csv / .md)
+│   ├── sample_test.mp4      # Video mẫu chuyển động tự sinh khi chạy evaluate.py hoặc main.py --demo
+│   └── sample_tc02_stationary.mp4  # Video mẫu đứng yên tự sinh dành riêng cho TC-02
+├── outputs/                 # Ảnh chụp từ giao diện, mặt nạ GT mẫu, evidence/ (TC-01..TC-04) và benchmark (.csv / .md)
 └── tests/
-    └── test_pipeline.py     # Bộ kiểm thử tự động kiểm tra toàn bộ 4 module
+    └── test_pipeline.py     # Bộ kiểm thử tự động kiểm tra toàn bộ 4 module (52 test cases)
 ```
 
 ---
@@ -64,19 +66,23 @@ python main.py --demo
 python main.py --video path/to/my_video.mp4 --roi face --effect face_sticker
 ```
 
-### Chạy thực nghiệm lấy số liệu Bảng 4.1 & 4.2 (`evaluate.py`)
+### Chạy thực nghiệm lấy số liệu Bảng 4.1 & 4.2 (`evaluate.py`) và ảnh minh chứng (`generate_evidence.py`)
 
 ```bash
-# Chạy 1 lệnh duy nhất: tự tạo assets/sample_test.mp4 + 20 mặt nạ chuẩn mẫu và xuất bảng kết quả
-python evaluate.py
+# Chạy 1 lệnh duy nhất: tự tạo video mẫu, video đứng yên TC-02, 20 mặt nạ GT và xuất bảng + ảnh minh chứng 2×2
+python evaluate.py --save-evidence
 
-# Hoặc chạy trên video tự quay kèm thư mục mặt nạ chuẩn (Ground Truth .png) của nhóm
-python evaluate.py --video video_tu_quay.mp4 --gt-dir thu_muc_gt_masks/
+# Hoặc chạy trên video tự quay của nhóm (tách riêng clip đứng yên --tc02-video cho TC-02)
+python evaluate.py --video video_tu_quay.mp4 --gt-dir thu_muc_gt_masks/ --tc02-video video_dung_yen.mp4 --ema-alpha 0.6 --save-evidence
+
+# Xuất riêng bộ 4 ảnh đối chứng 2×2 cho TC-01..TC-04 (có thể truyền video thật cho từng TC)
+python generate_evidence.py --video real.mp4 --gt-dir real_gt/ --tc02-video stay.mp4 --tc03-video tilt.mp4 --tc04-video lowlight.mp4
 ```
 
-Kết quả được in ngay trên terminal và tự lưu thành 2 tệp dễ đưa vào báo cáo:
-- `outputs/benchmark_results.csv` (mở trực tiếp bằng Excel không lỗi tiếng Việt)
-- `outputs/benchmark_results.md` (bảng Markdown sẵn sàng sao chép vào Word)
+Kết quả được in ngay trên terminal và tự lưu thành các tệp dễ đưa vào báo cáo:
+- `outputs/benchmark_results.csv` (mở trực tiếp bằng Excel không lỗi tiếng Việt, ghi đủ `ema_alpha` và mức giảm `TC-02`)
+- `outputs/benchmark_results.md` (bảng Markdown kèm cấu hình phần cứng CPU/RAM/OS sẵn sàng sao chép vào Word)
+- `outputs/evidence/tc01_classical_vs_mediapipe.png`, `tc02_raw_vs_refined.png`, `tc03_sticker_tracking.png`, `tc04_lowlight_clahe.png` và `evidence_summary.md`
 
 ### Chạy bộ test tự động (`pytest`)
 
@@ -159,17 +165,18 @@ Tất cả 11 hiệu ứng theo Bảng 3.1 được điều phối qua hàm `app
 
 ---
 
-## 5. Kết quả thực nghiệm mẫu (đo từ `python evaluate.py`)
+## 5. Kết quả thực nghiệm mẫu (đo từ `python evaluate.py --save-evidence` trên Windows CPU)
 
+- **Cấu hình máy đo:** `AMD Ryzen 9 7945HX (32 luồng logic)`, `31.7 GB RAM`, `Windows 10`, Python `3.10.11`, OpenCV `4.10.0`, MediaPipe `0.10.14`.
 - **TC-01 (IoU trên 20 khung Ground Truth mẫu):**
-  - Cổ điển (`MOG2 + HSV/YCrCb`): `0.1478` (thô) -> `0.1492` (sau tinh chỉnh)
-  - MediaPipe (`Selfie Segmenter`): `0.9735` (thô) -> `0.9672` (sau tinh chỉnh, biên mềm hơn)
-- **TC-02 (Độ dao động biên $\Delta M_t$ khi Tắt -> Bật tinh chỉnh):**
-  - Cổ điển: `0.01198` -> `0.00747` (**giảm 37.6%**)
-  - MediaPipe: `0.00689` -> `0.00663` (**giảm 3.8%** trên video mẫu chuyển động đều; giảm mạnh hơn trên webcam thật nhiều nhiễu)
+  - Cổ điển (`MOG2 + HSV/YCrCb`): `0.1461` (thô) -> `0.1489` (sau tinh chỉnh)
+  - MediaPipe (`Selfie Segmenter`): `0.9736` (thô) -> `0.9674` (sau tinh chỉnh, biên mềm hơn)
+- **TC-02 (Độ dao động biên $\Delta M_t$ trên chuỗi đứng yên `sample_tc02_stationary.mp4`, $\alpha = 0.60$, Tắt -> Bật tinh chỉnh):**
+  - Cổ điển: `0.02165` -> `0.00779` (**giảm 64.0%**)
+  - MediaPipe: `0.00050` -> `0.00025` (**giảm 49.1%**)
 - **TC-05 (Hiệu năng CPU — Bảng 4.2):**
-  - `Xóa phông nền (640×480, Cổ điển, Tắt/Bật)`: **171.5 / 153.2 FPS** (Đạt $\ge 25$)
-  - `Xóa phông nền (640×480, MediaPipe, Tắt/Bật)`: **167.4 / 136.9 FPS** (Đạt $\ge 25$)
-  - `Xóa phông nền (1280×720, MediaPipe, Bật)`: **77.7 FPS** (Đạt $\ge 18$)
-  - `Hiệu ứng vùng người — Sketch (640×480, MediaPipe, Bật)`: **159.3 FPS** (Đạt $\ge 25$)
-  - `Gắn nhãn dán mặt — Affine 2D (640×480, MediaPipe, Bật)`: **112.8 FPS** (Đạt $\ge 25$)
+  - `Xóa phông nền (640×480, Cổ điển, Tắt/Bật)`: **86.5 / 53.7 FPS** (Đạt $\ge 25$)
+  - `Xóa phông nền (640×480, MediaPipe, Tắt/Bật)`: **75.6 / 47.9 FPS** (Đạt $\ge 25$)
+  - `Xóa phông nền (1280×720, MediaPipe, Bật)`: **28.1 FPS** (Đạt $\ge 18$)
+  - `Hiệu ứng vùng người — Sketch (640×480, MediaPipe, Bật)`: **41.5 FPS** (Đạt $\ge 25$)
+  - `Gắn nhãn dán mặt — Affine 2D (640×480, MediaPipe, Bật)`: **30.4 FPS** (Đạt $\ge 25$)

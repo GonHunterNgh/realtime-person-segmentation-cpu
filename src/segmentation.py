@@ -147,12 +147,13 @@ def smooth_mask_ema(
     - alpha nhỏ -> biên rất êm, ít rung nhưng trễ nhẹ khi di chuyển nhanh.
     - alpha lớn -> phản ứng nhanh theo chuyển động nhưng biên ổn định ít hơn.
     """
-    curr = np.clip(current_mask.astype(np.float32), 0.0, 1.0)
+    curr = np.clip(current_mask.astype(np.float32, copy=False), 0.0, 1.0)
     if prev_mask is None or prev_mask.shape != curr.shape:
         return curr.copy()
 
     a = float(np.clip(alpha, 0.05, 1.0))
-    smoothed = a * curr + (1.0 - a) * prev_mask.astype(np.float32)
+    prev_f32 = prev_mask.astype(np.float32, copy=False)
+    smoothed = cv2.addWeighted(curr, a, prev_f32, 1.0 - a, 0.0)
     return np.clip(smoothed, 0.0, 1.0)
 
 

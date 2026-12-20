@@ -39,10 +39,16 @@ def blend_with_mask(
     if mask.shape[:2] != (h, w):
         mask = cv2.resize(mask.astype(np.float32), (w, h), interpolation=cv2.INTER_LINEAR)
 
-    # Chuẩn hóa mặt nạ về [0, 1] và thêm trục kênh (H, W, 1) để nhân phát sóng với ảnh 3 kênh
-    alpha = np.clip(mask.astype(np.float32), 0.0, 1.0)[:, :, np.newaxis]
+    # Chuẩn hóa mặt nạ về [0, 1] float32 liên tục trong bộ nhớ
+    w1 = np.ascontiguousarray(np.clip(mask.astype(np.float32, copy=False), 0.0, 1.0))
+    w2 = 1.0 - w1
 
-    # Phép trộn vector hóa NumPy: nhanh hơn rất nhiều so với vòng lặp từng điểm ảnh
+    # Ưu tiên cv2.blendLinear (SIMD đa luồng C++ trong OpenCV) để tránh cấp phát nhiều
+    # mảng float32 lớn trên Windows, giữ đúng công thức I_out = w1 * fg + w2 * bg.
+    if fg_bgr.dtype == np.uint8 and bg_bgr.dtype == np.uint8 and hasattr(cv2, "blendLinear"):
+        return cv2.blendLinear(fg_bgr, bg_bgr, w1, w2)
+
+    alpha = w1[:, :, np.newaxis]
     blended = alpha * fg_bgr.astype(np.float32) + (1.0 - alpha) * bg_bgr.astype(np.float32)
     return np.clip(blended, 0, 255).astype(np.uint8)
 

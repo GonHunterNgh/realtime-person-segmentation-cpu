@@ -26,3 +26,4 @@ outputs/*.png
 outputs/*.jpg
 outputs/sample_gt/
 assets/sample_test.mp4
+assets/sample_tc02_stationary.mp4

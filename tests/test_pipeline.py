@@ -216,6 +216,23 @@ class TestModule1Capture:
         ok, frame = vs.read()
         assert ok is False and frame is None
 
+    def test_video_source_read_handles_cv2_error_gracefully(self):
+        class _BrokenCap:
+            def isOpened(self) -> bool:
+                return True
+
+            def read(self):
+                raise cv2.error("simulated MSMF _step >= minstep error")
+
+            def release(self) -> None:
+                pass
+
+        vs = VideoSource(source=0)
+        vs.cap = _BrokenCap()
+        ok, frame = vs.read()
+        assert ok is False and frame is None
+        vs.cap = None
+
 
 # =====================================================================
 # KIỂM THỬ MODULE 2: TÁCH VÙNG ROI & TINH CHỈNH MẶT NẠ (src/segmentation.py)
@@ -645,4 +662,44 @@ class TestEvaluateMetrics:
         m1 = np.full((20, 20), 0.50, dtype=np.float32)
         m2 = np.full((20, 20), 0.25, dtype=np.float32)
         assert compute_mask_jitter([m0, m1, m2]) == pytest.approx(0.25, abs=1e-6)
+
+    def test_stationary_tc02_reduces_jitter_and_records_alpha(self, tmp_path: Path):
+        from evaluate import (
+            create_stationary_tc02_video,
+            evaluate_tc02_stability,
+            read_video_frames,
+        )
+
+        clip_path = tmp_path / "tc02_stay.mp4"
+        create_stationary_tc02_video(video_path=clip_path, num_frames=20)
+        frames = read_video_frames(clip_path, max_frames=20, size=(640, 480))
+        rows = evaluate_tc02_stability(frames, warmup=4, ema_alpha=0.5)
+
+        assert len(rows) == 2
+        for r in rows:
+            assert r["ema_alpha"] == pytest.approx(0.5, abs=1e-6)
+            assert r["delta_off"] > 0.0
+            assert r["delta_on"] < r["delta_off"], f"TC-02 đứng yên phải giảm ΔM_t cho {r['method']}"
+            assert r["reduction_pct"] > 10.0
+
+    def test_generate_all_evidence_outputs_4_grids(self, tmp_path: Path):
+        from generate_evidence import generate_all_evidence
+
+        res = generate_all_evidence(output_dir=tmp_path, ema_alpha=0.6)
+        expected_files = [
+            "tc01_classical_vs_mediapipe.png",
+            "tc02_raw_vs_refined.png",
+            "tc03_sticker_tracking.png",
+            "tc04_lowlight_clahe.png",
+            "evidence_summary.md",
+        ]
+        for fname in expected_files:
+            fpath = tmp_path / fname
+            assert fpath.exists() and fpath.stat().st_size > 0
+            if fname.endswith(".png"):
+                img = cv2.imread(str(fpath), cv2.IMREAD_COLOR)
+                assert img is not None and img.shape[0] >= 480 and img.shape[1] >= 640
+        assert res["tc02"]["reduction_pct"] > 0.0
+        assert res["tc04"]["l_mean_on"] > res["tc04"]["l_mean_off"]
+        assert res["tc04"]["subject_l_std_on"] > res["tc04"]["subject_l_std_off"]
 
