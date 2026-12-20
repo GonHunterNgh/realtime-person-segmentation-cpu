@@ -23,12 +23,17 @@ from __future__ import annotations
 
 import argparse
 import csv
+import ctypes
 import math
+import os
+import platform
 import re
+import sys
 import time
 from pathlib import Path
 
 import cv2
+import mediapipe as mp
 import numpy as np
 
 from src import (
@@ -44,8 +49,67 @@ from src import (
 APP_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = APP_DIR / "assets"
 DEFAULT_VIDEO_PATH = ASSETS_DIR / "sample_test.mp4"
+DEFAULT_TC02_VIDEO_PATH = ASSETS_DIR / "sample_tc02_stationary.mp4"
 DEFAULT_OUTPUT_DIR = APP_DIR / "outputs"
 DEFAULT_GT_DIR = DEFAULT_OUTPUT_DIR / "sample_gt"
+
+
+def collect_hardware_info() -> dict[str, str]:
+    """Thu thập thông số phần cứng & môi trường thực thi (CPU, RAM, OS, Python, OpenCV, MediaPipe)."""
+    cpu_name = platform.processor() or platform.machine() or "Unknown CPU"
+    if sys.platform.startswith("win"):
+        try:
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0",
+            ) as key:
+                val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if val:
+                    cpu_name = str(val).strip()
+        except Exception:
+            pass
+
+    ram_str = "N/A"
+    if sys.platform.startswith("win"):
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                ram_gb = stat.ullTotalPhys / (1024 ** 3)
+                ram_str = f"{ram_gb:.1f} GB"
+        except Exception:
+            pass
+    elif hasattr(os, "sysconf") and "SC_PHYS_PAGES" in os.sysconf_names:
+        try:
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            ram_str = f"{(pages * page_size) / (1024 ** 3):.1f} GB"
+        except Exception:
+            pass
+
+    return {
+        "cpu": f"{cpu_name} ({os.cpu_count() or '?'} luồng logic)",
+        "ram": ram_str,
+        "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "python": platform.python_version(),
+        "opencv": cv2.__version__,
+        "mediapipe": getattr(mp, "__version__", "unknown"),
+    }
 
 
 # =====================================================================
@@ -58,6 +122,9 @@ def _draw_synthetic_person(
     center_y: int,
     tilt_deg: float = 0.0,
     noise_rng: np.random.Generator | None = None,
+    noise_sigma: float = 4.0,
+    brightness_scale: float = 1.0,
+    person_scale: float = 1.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Vẽ 1 nhân vật bán thân đơn giản trên nền phòng để tạo khung hình thử nghiệm
@@ -110,10 +177,10 @@ def _draw_synthetic_person(
     cv2.line(person_layer, (head_cx, eye_y + 4), (head_cx - 2, head_cy + 16), (125, 152, 195), 2)
     cv2.ellipse(person_layer, (head_cx, head_cy + 36), (20, 9), 0, 0, 180, (95, 95, 168), 3)
 
-    # Xoay nhẹ toàn bộ nhân vật quanh cổ để mô phỏng cử động nghiêng đầu nhẹ
-    if abs(tilt_deg) > 0.01:
+    # Xoay / co giãn nhân vật quanh cổ để mô phỏng nghiêng đầu hoặc thay đổi khoảng cách camera
+    if abs(tilt_deg) > 0.01 or abs(person_scale - 1.0) > 0.01:
         pivot = (float(center_x), float(center_y + 80))
-        rot_mat = cv2.getRotationMatrix2D(pivot, tilt_deg, 1.0)
+        rot_mat = cv2.getRotationMatrix2D(pivot, tilt_deg, float(person_scale))
         person_layer = cv2.warpAffine(person_layer, rot_mat, (w, h), flags=cv2.INTER_LINEAR)
         gt_mask = cv2.warpAffine(gt_mask, rot_mat, (w, h), flags=cv2.INTER_NEAREST)
 
@@ -122,9 +189,13 @@ def _draw_synthetic_person(
     fg_pixels = gt_mask > 127
     frame[fg_pixels] = person_layer[fg_pixels]
 
-    # Thêm nhiễu cảm biến webcam rất nhẹ để kiểm chứng bộ lọc ổn định biên EMA
-    if noise_rng is not None:
-        noise = noise_rng.normal(0.0, 4.0, frame.shape).astype(np.float32)
+    # Biến thiên độ sáng nhẹ (mô phỏng đèn phòng / tự động cân bằng phơi sáng webcam)
+    if abs(brightness_scale - 1.0) > 1e-4:
+        frame = np.clip(frame.astype(np.float32) * float(brightness_scale), 0, 255).astype(np.uint8)
+
+    # Thêm nhiễu cảm biến webcam để kiểm chứng bộ lọc ổn định biên EMA
+    if noise_rng is not None and noise_sigma > 0.0:
+        noise = noise_rng.normal(0.0, float(noise_sigma), frame.shape).astype(np.float32)
         frame = np.clip(frame.astype(np.float32) + noise, 0, 255).astype(np.uint8)
 
     return frame, gt_mask
@@ -245,6 +316,51 @@ def create_sample_video(
         writer.release()
 
     return video_file, gt_indices
+
+
+def create_stationary_tc02_video(
+    video_path: str | Path = DEFAULT_TC02_VIDEO_PATH,
+    num_frames: int = 50,
+    size: tuple[int, int] = (640, 480),
+    fps: float = 30.0,
+) -> Path:
+    """
+    Tạo đoạn video mẫu ĐỨNG YÊN dành riêng cho TC-02 (ổn định biên liên khung hình ΔM_t):
+    - Chủ thể giữ nguyên vị trí tâm khung hình (không dịch chuyển ngang) để ΔM_t cô lập đúng
+      nhiễu rung biên thay vì trộn lẫn chuyển động thân người.
+    - Bổ sung nhiễu cảm biến webcam (Gaussian noise) và dao động độ sáng đèn phòng nhẹ
+      giống điều kiện quay webcam thực tế trong nhà.
+    """
+    video_file = Path(video_path)
+    video_file.parent.mkdir(parents=True, exist_ok=True)
+
+    w, h = size
+    bg = _make_demo_room_bg(w, h)
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    writer = cv2.VideoWriter(str(video_file), fourcc, fps, (w, h))
+    if not writer.isOpened():
+        raise RuntimeError(f"Không thể khởi tạo VideoWriter để ghi: {video_file}")
+
+    rng = np.random.default_rng(2026)
+    try:
+        for i in range(num_frames):
+            # Giữ nguyên vị trí chủ thể (đứng yên); chỉ thay đổi nhiễu cảm biến & phơi sáng đèn nhẹ
+            flicker = 1.0 + 0.045 * math.sin(2.0 * math.pi * i / 5.0) + float(rng.normal(0.0, 0.018))
+            frame, _ = _draw_synthetic_person(
+                bg,
+                center_x=w // 2,
+                center_y=h // 2,
+                tilt_deg=0.0,
+                noise_rng=rng,
+                noise_sigma=12.0,
+                brightness_scale=flicker,
+            )
+            writer.write(frame)
+    finally:
+        writer.release()
+
+    return video_file
 
 
 # =====================================================================
@@ -380,13 +496,18 @@ def evaluate_tc01_iou(
     return results
 
 
-def evaluate_tc02_stability(frames: list[np.ndarray], warmup: int = 5) -> list[dict]:
+def evaluate_tc02_stability(
+    frames: list[np.ndarray],
+    warmup: int = 5,
+    ema_alpha: float = 0.6,
+) -> list[dict]:
     """
     TC-02: Đo độ dao động biên liên khung hình ΔM_t = mean(|M_t - M_(t-1)|)
-    khi Tắt tinh chỉnh (refine=False) so với khi Bật chuỗi tinh chỉnh (refine=True).
+    trên chuỗi chủ thể đứng yên khi Tắt tinh chỉnh (refine=False) so với khi Bật (refine=True).
     """
     results = []
     start_idx = min(warmup, max(0, len(frames) - 3))
+    alpha = float(np.clip(ema_alpha, 0.05, 1.0))
 
     for method in ("classical", "mediapipe"):
         masks_off: list[np.ndarray] = []
@@ -409,7 +530,12 @@ def evaluate_tc02_stability(frames: list[np.ndarray], warmup: int = 5) -> list[d
         try:
             for i, frame in enumerate(frames):
                 _, ref_m, _ = seg_on.segment(
-                    frame, roi="background", method=method, refine=True, ema_alpha=0.6, source_id=f"tc02_on_{method}"
+                    frame,
+                    roi="background",
+                    method=method,
+                    refine=True,
+                    ema_alpha=alpha,
+                    source_id=f"tc02_on_{method}",
                 )
                 if i >= start_idx:
                     masks_on.append(ref_m)
@@ -424,6 +550,7 @@ def evaluate_tc02_stability(frames: list[np.ndarray], warmup: int = 5) -> list[d
             {
                 "method": "Cổ điển" if method == "classical" else "MediaPipe",
                 "method_code": method,
+                "ema_alpha": alpha,
                 "delta_off": delta_off,
                 "delta_on": delta_on,
                 "reduction_pct": reduction_pct,
@@ -432,7 +559,11 @@ def evaluate_tc02_stability(frames: list[np.ndarray], warmup: int = 5) -> list[d
     return results
 
 
-def evaluate_tc05_table42(video_path: Path, num_frames: int = 45) -> list[dict]:
+def evaluate_tc05_table42(
+    video_path: Path,
+    num_frames: int = 45,
+    ema_alpha: float = 0.6,
+) -> list[dict]:
     """
     TC-05: Đo FPS trung bình và thời gian từng module (ms/khung hình) cho đúng 5 nhóm cấu hình
     trong Bảng 4.2 của đề cương ở 640x480 (>= 25 FPS) và 1280x720 (>= 18 FPS).
@@ -472,7 +603,12 @@ def evaluate_tc05_table42(video_path: Path, num_frames: int = 45) -> list[dict]:
                 ok, warm_frame = source.read()
                 if ok and warm_frame is not None:
                     _, warm_mask, warm_fp = segmenter.segment(
-                        warm_frame, roi=roi, method=method, refine=refine, source_id="warmup"
+                        warm_frame,
+                        roi=roi,
+                        method=method,
+                        refine=refine,
+                        ema_alpha=ema_alpha,
+                        source_id="warmup",
                     )
                     apply_effect(
                         warm_frame,
@@ -501,7 +637,7 @@ def evaluate_tc05_table42(video_path: Path, num_frames: int = 45) -> list[dict]:
                     roi=roi,
                     method=method,
                     refine=refine,
-                    ema_alpha=0.6,
+                    ema_alpha=ema_alpha,
                     source_id=f"{res_key}_{method}_{roi}_{refine}",
                 )
                 active_mask = refined_mask if refine else raw_mask
@@ -539,7 +675,7 @@ def evaluate_tc05_table42(video_path: Path, num_frames: int = 45) -> list[dict]:
         passed = avg_fps >= target_fps
 
         note = (
-            f"ΔM_t={jitter:.4f}; biên mượt & ổn định"
+            f"α={ema_alpha:.2f}, ΔM_t={jitter:.4f}; biên mượt & ổn định"
             if refine
             else f"ΔM_t={jitter:.4f}; biên thô dễ rung hơn"
         )
@@ -548,7 +684,9 @@ def evaluate_tc05_table42(video_path: Path, num_frames: int = 45) -> list[dict]:
                 "config": label,
                 "resolution": res_key.replace("x", "×"),
                 "method": "Cổ điển" if method == "classical" else "MediaPipe",
+                "method_code": method,
                 "refine": "Bật" if refine else "Tắt",
+                "ema_alpha": ema_alpha if refine else None,
                 "fps": avg_fps,
                 "target_fps": target_fps,
                 "passed": passed,
@@ -574,16 +712,25 @@ def print_and_save_reports(
     tc05_rows: list[dict],
     output_dir: Path,
     video_path: Path,
+    tc02_video_path: Path | None = None,
+    ema_alpha: float = 0.6,
+    hw_info: dict[str, str] | None = None,
 ) -> tuple[Path, Path]:
     """In bảng kết quả gọn đẹp ra terminal và xuất 2 file benchmark_results.csv, .md."""
     output_dir.mkdir(parents=True, exist_ok=True)
     csv_path = output_dir / "benchmark_results.csv"
     md_path = output_dir / "benchmark_results.md"
+    hw = hw_info if hw_info is not None else collect_hardware_info()
+    tc02_src = tc02_video_path if tc02_video_path is not None else video_path
+    tc02_by_method = {r.get("method_code", ""): r for r in tc02_rows}
 
-    print("\n" + "=" * 86)
+    print("\n" + "=" * 92)
     print("KẾT QUẢ THỰC NGHIỆM HỆ THỐNG XỬ LÝ ẢNH SỐ (PHẦN 4 — BẢNG 4.1 & 4.2)")
-    print(f"Nguồn video: {video_path}")
-    print("=" * 86)
+    print(f"Nguồn video TC-01 / TC-05: {video_path}")
+    print(f"Nguồn video TC-02 (đứng yên): {tc02_src} (EMA α={ema_alpha:.2f})")
+    print(f"Cấu hình máy: CPU={hw['cpu']} | RAM={hw['ram']} | OS={hw['os']}")
+    print(f"Môi trường:   Python {hw['python']} | OpenCV {hw['opencv']} | MediaPipe {hw['mediapipe']}")
+    print("=" * 92)
 
     # --- Bảng 1: TC-01 IoU ---
     print("\n[TC-01] SO SÁNH ĐỘ CHÍNH XÁC TÁCH VÙNG NGƯỜI (IoU = |M_pred ∩ M_gt| / |M_pred ∪ M_gt|)")
@@ -598,12 +745,13 @@ def print_and_save_reports(
         print("  (Bỏ qua TC-01 vì chưa cung cấp thư mục mặt nạ chuẩn --gt-dir)")
 
     # --- Bảng 2: TC-02 Ổn định biên ΔM_t ---
-    print("\n[TC-02] ĐỘ DAO ĐỘNG BIÊN LIÊN KHUNG HÌNH ΔM_t = mean(|M_t - M_(t-1)|)")
-    print(f"{'Phương pháp':<16} | {'ΔM_t (Tắt)':>12} | {'ΔM_t (Bật)':>12} | {'Mức giảm dao động':>18}")
-    print("-" * 68)
+    print(f"\n[TC-02] ĐỘ DAO ĐỘNG BIÊN LIÊN KHUNG HÌNH ΔM_t = mean(|M_t - M_(t-1)|) — CHUỖI ĐỨNG YÊN")
+    print(f"{'Phương pháp':<16} | {'EMA α':>6} | {'ΔM_t (Tắt)':>12} | {'ΔM_t (Bật)':>12} | {'Mức giảm dao động':>18}")
+    print("-" * 77)
     for r in tc02_rows:
+        r_alpha = float(r.get("ema_alpha", ema_alpha))
         print(
-            f"{r['method']:<16} | {r['delta_off']:>12.5f} | {r['delta_on']:>12.5f} | {r['reduction_pct']:>16.1f}%"
+            f"{r['method']:<16} | {r_alpha:>6.2f} | {r['delta_off']:>12.5f} | {r['delta_on']:>12.5f} | {r['reduction_pct']:>16.1f}%"
         )
 
     # --- Bảng 3: TC-05 Bảng 4.2 FPS & Thời gian từng module ---
@@ -629,6 +777,7 @@ def print_and_save_reports(
             "resolution",
             "method",
             "refine",
+            "ema_alpha",
             "fps",
             "target_fps",
             "passed",
@@ -637,20 +786,36 @@ def print_and_save_reports(
             "effect_ms",
             "total_ms",
             "delta_m",
+            "tc02_delta_off",
+            "tc02_delta_on",
+            "tc02_reduction_pct",
             "note",
         ]
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for r in tc05_rows:
+            mcode = r.get("method_code", "classical" if r["method"] == "Cổ điển" else "mediapipe")
+            tc02_ref = tc02_by_method.get(mcode, {})
+            alpha_val = r.get("ema_alpha")
             writer.writerow(
                 {
-                    **r,
+                    "config": r["config"],
+                    "resolution": r["resolution"],
+                    "method": r["method"],
+                    "refine": r["refine"],
+                    "ema_alpha": f"{alpha_val:.2f}" if alpha_val is not None else "",
                     "fps": f"{r['fps']:.2f}",
+                    "target_fps": r["target_fps"],
+                    "passed": r["passed"],
                     "capture_ms": f"{r['capture_ms']:.2f}",
                     "segment_ms": f"{r['segment_ms']:.2f}",
                     "effect_ms": f"{r['effect_ms']:.2f}",
                     "total_ms": f"{r['total_ms']:.2f}",
                     "delta_m": f"{r['delta_m']:.5f}",
+                    "tc02_delta_off": f"{tc02_ref['delta_off']:.5f}" if "delta_off" in tc02_ref else "",
+                    "tc02_delta_on": f"{tc02_ref['delta_on']:.5f}" if "delta_on" in tc02_ref else "",
+                    "tc02_reduction_pct": f"{tc02_ref['reduction_pct']:.1f}%" if "reduction_pct" in tc02_ref else "",
+                    "note": r["note"],
                 }
             )
 
@@ -658,7 +823,14 @@ def print_and_save_reports(
     md_lines = [
         "# Kết quả thực nghiệm đánh giá hệ thống (Phần 4)",
         "",
-        f"- **Nguồn video:** `{video_path.name}`",
+        "## Cấu hình môi trường & dữ liệu thử nghiệm",
+        "",
+        f"- **CPU:** `{hw['cpu']}`",
+        f"- **RAM:** `{hw['ram']}`",
+        f"- **Hệ điều hành:** `{hw['os']}`",
+        f"- **Môi trường phần mềm:** Python `{hw['python']}`, OpenCV `{hw['opencv']}`, MediaPipe `{hw['mediapipe']}`",
+        f"- **Nguồn video TC-01 / TC-05:** `{video_path.name}`",
+        f"- **Nguồn video TC-02 (chủ thể đứng yên):** `{tc02_src.name}` (tham số EMA $\\alpha = {ema_alpha:.2f}$)",
         "",
         "## 1. Đối chứng độ chính xác tách vùng người — IoU (TC-01)",
         "",
@@ -680,15 +852,16 @@ def print_and_save_reports(
     md_lines.extend(
         [
             "",
-            "## 2. Đánh giá ổn định biên liên khung hình — ΔM_t (TC-02)",
+            "## 2. Đánh giá ổn định biên liên khung hình trên chủ thể đứng yên — ΔM_t (TC-02)",
             "",
-            "| Phương pháp | ΔM_t (Tắt tinh chỉnh) | ΔM_t (Bật tinh chỉnh) | Mức giảm dao động |",
-            "| --- | ---: | ---: | ---: |",
+            "| Phương pháp | Tham số EMA (α) | ΔM_t (Tắt tinh chỉnh) | ΔM_t (Bật tinh chỉnh) | Mức giảm dao động |",
+            "| --- | ---: | ---: | ---: | ---: |",
         ]
     )
     for r in tc02_rows:
+        r_alpha = float(r.get("ema_alpha", ema_alpha))
         md_lines.append(
-            f"| {r['method']} | {r['delta_off']:.5f} | {r['delta_on']:.5f} | {r['reduction_pct']:.1f}% |"
+            f"| {r['method']} | {r_alpha:.2f} | {r['delta_off']:.5f} | {r['delta_on']:.5f} | {r['reduction_pct']:.1f}% |"
         )
 
     md_lines.extend(
@@ -722,19 +895,31 @@ def print_and_save_reports(
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Script thực nghiệm đánh giá IoU, ΔM_t và FPS CPU (Phần 4 — Bảng 4.1 & 4.2)."
+        description="Script thực nghiệm đánh giá IoU, ΔM_t (đứng yên) và FPS CPU (Phần 4 — Bảng 4.1 & 4.2)."
     )
     parser.add_argument(
         "--video",
         type=str,
         default=None,
-        help="Đường dẫn tệp video thử nghiệm (.mp4/.avi). Mặc định tự tạo assets/sample_test.mp4.",
+        help="Đường dẫn tệp video thử nghiệm cho TC-01 & TC-05 (.mp4/.avi). Mặc định tự tạo assets/sample_test.mp4.",
+    )
+    parser.add_argument(
+        "--tc02-video",
+        type=str,
+        default=None,
+        help="Đường dẫn clip chủ thể ĐỨNG YÊN dành riêng cho TC-02. Mặc định tự tạo assets/sample_tc02_stationary.mp4.",
     )
     parser.add_argument(
         "--gt-dir",
         type=str,
         default=None,
         help="Thư mục chứa mặt nạ chuẩn Ground Truth (.png) ứng với video.",
+    )
+    parser.add_argument(
+        "--ema-alpha",
+        type=float,
+        default=0.6,
+        help="Hệ số làm mượt EMA α trong (0.05, 1.0] dùng cho TC-02 & TC-05 (mặc định: 0.6).",
     )
     parser.add_argument(
         "--frames",
@@ -751,7 +936,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--regenerate",
         action="store_true",
-        help="Tạo lại video mẫu assets/sample_test.mp4 và mặt nạ chuẩn mẫu.",
+        help="Tạo lại các video mẫu và mặt nạ chuẩn mẫu.",
+    )
+    parser.add_argument(
+        "--save-evidence",
+        action="store_true",
+        help="Tự động xuất thêm bộ ảnh đối chứng 2x2 cho TC-01..TC-04 vào outputs/evidence/.",
     )
     return parser.parse_args()
 
@@ -759,8 +949,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     output_dir = Path(args.output_dir)
+    ema_alpha = float(np.clip(args.ema_alpha, 0.05, 1.0))
 
-    # Nếu người dùng không truyền video riêng: tự tạo/dùng video mẫu + mặt nạ chuẩn mẫu
+    # 1) Nguồn video cho TC-01 & TC-05
     if args.video is None:
         video_path = DEFAULT_VIDEO_PATH
         gt_dir = Path(args.gt_dir) if args.gt_dir else (output_dir / "sample_gt")
@@ -780,21 +971,64 @@ def main() -> int:
             raise FileNotFoundError(f"Không tìm thấy tệp video: {video_path}")
         gt_dir = Path(args.gt_dir) if args.gt_dir else None
 
+    # 2) Nguồn video ĐỨNG YÊN cho TC-02 (tách riêng khỏi video chuyển động để cô lập nhiễu biên)
+    if args.tc02_video is not None:
+        tc02_video_path = Path(args.tc02_video)
+        if not tc02_video_path.exists():
+            raise FileNotFoundError(f"Không tìm thấy tệp video TC-02: {tc02_video_path}")
+    elif args.video is None:
+        tc02_video_path = DEFAULT_TC02_VIDEO_PATH
+        if args.regenerate or not tc02_video_path.exists():
+            print(f"Đang tạo video đứng yên cho TC-02 ({tc02_video_path.name})...")
+            create_stationary_tc02_video(
+                video_path=tc02_video_path,
+                num_frames=max(50, args.frames),
+            )
+    else:
+        # Người dùng truyền video tự quay nhưng không tách riêng --tc02-video
+        tc02_video_path = video_path
+        print("Lưu ý: Chưa truyền --tc02-video, tạm dùng chung --video cho TC-02 (nên dùng clip đứng yên riêng).")
+
     # Đọc đủ số khung hình (tối thiểu 50 để khớp trọn vẹn 20 khung GT của video mẫu)
     eval_frames = max(50, args.frames)
     frames_480p = read_video_frames(video_path, max_frames=eval_frames, size=(640, 480))
+    tc02_frames = (
+        frames_480p
+        if tc02_video_path == video_path
+        else read_video_frames(tc02_video_path, max_frames=eval_frames, size=(640, 480))
+    )
     gt_masks = load_ground_truth_masks(gt_dir, len(frames_480p)) if (gt_dir and gt_dir.exists()) else {}
 
     print("Đang chạy TC-01 (đo IoU Cổ điển vs MediaPipe)...")
     tc01_rows = evaluate_tc01_iou(frames_480p, gt_masks)
 
-    print("Đang chạy TC-02 (đo độ dao động biên ΔM_t khi Tắt vs Bật tinh chỉnh)...")
-    tc02_rows = evaluate_tc02_stability(frames_480p)
+    print(f"Đang chạy TC-02 (đo độ dao động biên ΔM_t trên chuỗi đứng yên, α={ema_alpha:.2f})...")
+    tc02_rows = evaluate_tc02_stability(tc02_frames, ema_alpha=ema_alpha)
 
     print("Đang chạy TC-05 (đo FPS & thời gian từng module cho Bảng 4.2)...")
-    tc05_rows = evaluate_tc05_table42(video_path, num_frames=args.frames)
+    tc05_rows = evaluate_tc05_table42(video_path, num_frames=args.frames, ema_alpha=ema_alpha)
 
-    print_and_save_reports(tc01_rows, tc02_rows, tc05_rows, output_dir, video_path)
+    print_and_save_reports(
+        tc01_rows,
+        tc02_rows,
+        tc05_rows,
+        output_dir,
+        video_path,
+        tc02_video_path=tc02_video_path,
+        ema_alpha=ema_alpha,
+    )
+
+    if args.save_evidence:
+        from generate_evidence import generate_all_evidence
+
+        print("\nĐang tạo bộ ảnh minh chứng đối chứng 2×2 (TC-01..TC-04)...")
+        generate_all_evidence(
+            output_dir=output_dir / "evidence",
+            tc01_video=video_path,
+            gt_dir=gt_dir,
+            tc02_video=tc02_video_path,
+            ema_alpha=ema_alpha,
+        )
     return 0
 
 

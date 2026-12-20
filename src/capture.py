@@ -10,6 +10,7 @@ Nhiệm vụ chính theo đề cương:
 """
 
 from pathlib import Path
+import sys
 import cv2
 import numpy as np
 
@@ -103,6 +104,20 @@ class VideoSource:
 
         self.cap: cv2.VideoCapture | None = None
         self.is_file: bool = False
+        self._backend: int | None = None
+
+    @staticmethod
+    def _open_webcam_capture(index: int) -> tuple[cv2.VideoCapture, int]:
+        """
+        Mở webcam theo chỉ số. Trên Windows ưu tiên DirectShow (CAP_DSHOW) để tránh lỗi
+        MSMF (_step >= minstep) khi đổi độ phân giải trong lúc luồng video đang chạy.
+        """
+        if sys.platform.startswith("win") and hasattr(cv2, "CAP_DSHOW"):
+            cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+            if cap.isOpened():
+                return cap, int(cv2.CAP_DSHOW)
+            cap.release()
+        return cv2.VideoCapture(index), int(cv2.CAP_ANY)
 
     def open(self, source: int | str | Path | None = None) -> bool:
         """Mở nguồn video mới (đóng nguồn cũ nếu đang mở). Trả về True nếu mở thành công."""
@@ -114,17 +129,21 @@ class VideoSource:
         # Phân biệt nguồn là tệp video hay chỉ số webcam (int)
         if isinstance(self.source, (str, Path)):
             self.is_file = True
+            self._backend = None
             video_path = str(self.source)
             if not Path(video_path).exists():
                 return False
             self.cap = cv2.VideoCapture(video_path)
         else:
             self.is_file = False
-            self.cap = cv2.VideoCapture(int(self.source))
+            self.cap, self._backend = self._open_webcam_capture(int(self.source))
             if self.cap.isOpened():
                 # Gợi ý độ phân giải mong muốn cho webcam
-                self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
-                self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+                try:
+                    self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
+                    self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+                except cv2.error:
+                    pass
 
         if not self.cap or not self.cap.isOpened():
             self.release()
@@ -139,8 +158,16 @@ class VideoSource:
         """Đổi độ phân giải đầu ra (ví dụ 640x480 hoặc 1280x720)."""
         self.size = (int(width), int(height))
         if self.cap is not None and self.cap.isOpened() and not self.is_file:
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+            # Trên Windows với backend không phải DirectShow (ví dụ MSMF), mở lại capture
+            # để driver cấp lại bộ đệm đúng stride, tránh lỗi cv2.error (_step >= minstep).
+            if sys.platform.startswith("win") and self._backend != getattr(cv2, "CAP_DSHOW", None):
+                self.open(self.source)
+            else:
+                try:
+                    self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.size[0])
+                    self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.size[1])
+                except cv2.error:
+                    pass
 
     def read(self) -> tuple[bool, np.ndarray | None]:
         """
@@ -150,14 +177,20 @@ class VideoSource:
         if not self.is_opened():
             return False, None
 
-        ret, frame = self.cap.read()
+        try:
+            ret, frame = self.cap.read()
+        except cv2.error:
+            return False, None
 
         # Khi đọc hết tệp video: tua về frame 0 để chạy thử lặp lại liên tục
         if not ret and self.is_file and self.loop_video:
-            self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            ret, frame = self.cap.read()
+            try:
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                ret, frame = self.cap.read()
+            except cv2.error:
+                return False, None
 
-        if not ret or frame is None:
+        if not ret or frame is None or frame.size == 0:
             return False, None
 
         processed = preprocess_frame(
