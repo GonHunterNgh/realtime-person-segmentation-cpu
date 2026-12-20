@@ -466,9 +466,25 @@ class DigitalImageApp(ctk.CTk):
     def _on_resolution_changed(self, value: str) -> None:
         self.resolution_key = RES_UI_TO_CODE[value]
         w, h = RESOLUTIONS[self.resolution_key]
-        self.video_source.set_resolution(w, h)
+        ok = self.video_source.set_resolution(w, h)
         self.fps_counter.reset()
-        self.status_label.configure(text=f"Đã chuyển độ phân giải sang {value}.")
+        if ok:
+            self.status_label.configure(text=f"Đã chuyển độ phân giải sang {value}.")
+            return
+
+        # Nếu mở lại webcam thất bại sau khi đổi độ phân giải (ví dụ lỗi MSMF trên Windows):
+        # chủ động gọi lại luồng phục hồi (thử mở lại webcam hoặc chuyển sang video mẫu demo).
+        recovered = self._open_webcam()
+        if not recovered:
+            self.status_label.configure(
+                text=f"Lỗi đổi độ phân giải {value} trên webcam — không thể mở lại nguồn video."
+            )
+        elif self.video_source.is_file:
+            self.status_label.configure(
+                text=f"Lỗi mở lại webcam ở {value} — đã tự chuyển sang Video mẫu demo."
+            )
+        else:
+            self.status_label.configure(text=f"Đã phục hồi webcam ở độ phân giải {value}.")
 
     def _on_method_changed(self, value: str) -> None:
         self.method_code = METHOD_UI_TO_CODE[value]
