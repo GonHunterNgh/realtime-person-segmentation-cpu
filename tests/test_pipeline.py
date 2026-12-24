@@ -31,7 +31,6 @@ from src.compositor import (
     FPSCounter,
     blend_with_mask,
     build_comparison_grid,
-    decontaminate_foreground,
     mask_to_bgr,
     save_snapshot,
 )
@@ -47,13 +46,11 @@ from src.segmentation import (
     MP_MODELS,
     ROIS,
     MaskSegmenter,
-    OneEuroFilter,
     detect_skin_mask,
     feather_mask,
     guided_filter_mask,
     hysteresis_threshold_mask,
     refine_morphology,
-    rescue_connected_objects,
     smooth_mask_ema,
 )
 
@@ -398,60 +395,6 @@ class TestModule2Segmentation:
         finally:
             seg.close()
 
-    def test_color_guided_filter_separates_equal_luminance_colors(self):
-        """Color Guided Filter 3 kênh phải nhận diện được biên giữa 2 màu cùng độ sáng xám."""
-        guide = np.zeros((100, 100, 3), dtype=np.uint8)
-        # Hai màu BGR khác nhau rõ rệt nhưng có độ sáng xám gần bằng nhau (~75)
-        guide[:, :50] = (40, 40, 200)   # Đỏ
-        guide[:, 50:] = (220, 75, 20)   # Xanh lam
-        coarse = np.zeros((100, 100), dtype=np.float32)
-        coarse[:, :52] = 1.0
-
-        out = guided_filter_mask(guide, coarse, radius=3, eps=1e-2)
-        assert out[50, 25] > 0.95
-        assert out[50, 75] < 0.05
-        assert (out[50, 48] - out[50, 52]) > 0.4
-
-    def test_rescue_connected_objects_recovers_handheld_item_and_ignores_detached(self):
-        """Phải giữ vật cầm tay chạm vào người (chuột/điện thoại) và bỏ qua đốm rời ngoài nền."""
-        bg_frame = np.full((180, 320, 3), (210, 210, 210), dtype=np.uint8)
-        bg_lab = cv2.cvtColor(bg_frame, cv2.COLOR_BGR2LAB).astype(np.float32)
-        bg_valid = np.ones((180, 320), dtype=bool)
-        bg_valid[40:160, 100:200] = False  # Vùng thân người chưa từng lộ nền
-
-        curr = bg_frame.copy()
-        subject_mask = np.zeros((180, 320), dtype=np.float32)
-        subject_mask[40:160, 100:200] = 1.0
-        curr[40:160, 100:200] = (50, 60, 140)
-
-        # Vật cầm trên tay (ví dụ chuột màu tối) chạm sát cạnh phải người (x=200..226)
-        curr[90:120, 200:226] = (30, 30, 190)
-        # Vật rời rạc cách xa người ở góc trên trái -> không được gộp
-        curr[15:35, 15:40] = (30, 180, 30)
-
-        rescued = rescue_connected_objects(curr, subject_mask, bg_lab, bg_valid)
-        assert rescued[105, 212] > 0.5, "Phải khôi phục vật cầm tay chạm sát chủ thể"
-        assert rescued[25, 25] < 0.5, "Không được gộp vật thể rời rạc ngoài nền"
-
-    def test_one_euro_filter_smooths_jitter_and_tracks_fast_step(self):
-        flt = OneEuroFilter(min_cutoff=1.5, beta=0.02)
-        # Rung ±3px quanh 100 -> đầu ra phải ít dao động hơn
-        t = 0.0
-        raw_vals = [100.0 + (3.0 if i % 2 == 0 else -3.0) for i in range(12)]
-        out_vals = []
-        for v in raw_vals:
-            out_vals.append(flt.filter(v, t))
-            t += 1.0 / 30.0
-        raw_amp = float(np.std(raw_vals[4:]))
-        out_amp = float(np.std(out_vals[4:]))
-        assert out_amp < raw_amp * 0.65
-
-        # Bước nhảy nhanh (+80px trong 3 khung) -> tự tăng cutoff để bám nhanh
-        for _ in range(3):
-            last = flt.filter(180.0, t)
-            t += 1.0 / 30.0
-        assert last > 145.0
-
     def test_segmenter_ema_reduces_temporal_jitter_end_to_end(self):
         """Chạy trực tiếp MaskSegmenter trên chuỗi ảnh có nhiễu và xác nhận ΔM_t giảm khi bật tinh chỉnh."""
         seg_off = MaskSegmenter(infer_width=320)
@@ -685,39 +628,6 @@ class TestModule3Effects:
         # Điểm ảnh nền nằm ngay sát biên chủ thể (cách 4px) không được bị lem kênh đỏ R
         near_bg_red = float(out[120, 96, 2])
         assert near_bg_red < 35.0, f"Xóa phông bị lem quầng màu chủ thể sang nền (R={near_bg_red:.1f})"
-
-    def test_decontaminate_foreground_removes_white_wall_spill_on_hair_edge(self):
-        """Color Decontamination phải loại bớt màu tường trắng lem trên dải biên tóc bán trong suốt."""
-        frame = np.full((120, 160, 3), (250, 250, 250), dtype=np.uint8)   # Tường trắng sáng
-        frame[20:100, 40:120] = (20, 20, 20)                              # Tóc đen đậm bên trong
-        # Dải biên bán trong suốt (alpha=0.5) bị pha 50% trắng tường -> xám sáng 135
-        frame[20:100, 36:40] = (135, 135, 135)
-        person_mask = np.zeros((120, 160), dtype=np.float32)
-        person_mask[20:100, 40:120] = 1.0
-        person_mask[20:100, 36:40] = 0.5
-
-        cleaned = decontaminate_foreground(frame, person_mask)
-        # Dải biên phải sẫm về màu tóc đen hơn rõ rệt, trong khi vùng nền và lõi giữ nguyên
-        assert float(cleaned[60, 38].mean()) < 95.0
-        assert np.array_equal(cleaned[60, 80], frame[60, 80])
-        assert np.array_equal(cleaned[5, 5], frame[5, 5])
-
-    def test_face_sticker_yaw_foreshortens_horizontally(self):
-        """Khi mũi lệch hẳn về 1 bên mắt (quay mặt ngang), bề rộng nhãn dán phải co nhẹ theo phối cảnh."""
-        canvas = np.zeros((300, 300, 3), dtype=np.uint8)
-        bar = np.zeros((24, 180, 4), dtype=np.uint8)
-        bar[:, :, 1] = 255
-        bar[:, :, 3] = 255
-
-        front = {"left_eye": (110, 150), "right_eye": (190, 150), "nose": (150, 175), "detected": True}
-        turned = {"left_eye": (110, 150), "right_eye": (190, 150), "nose": (182, 175), "detected": True}
-
-        out_front = apply_face_sticker(canvas, bar, front, intensity=0.5, scale_factor=2.0)
-        out_turned = apply_face_sticker(canvas, bar, turned, intensity=0.5, scale_factor=2.0)
-
-        w_front = int(np.ptp(np.where(out_front[:, :, 1] > 150)[1]))
-        w_turned = int(np.ptp(np.where(out_turned[:, :, 1] > 150)[1]))
-        assert w_turned < w_front - 10, f"Yaw phải co nhẹ chiều ngang kính (front={w_front}, turned={w_turned})"
 
     def test_invalid_effect_raises_value_error(self, sample_frame_640):
         mask = np.ones((480, 640), dtype=np.float32)

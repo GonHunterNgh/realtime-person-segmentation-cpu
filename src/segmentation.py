@@ -18,9 +18,7 @@ Chuỗi tinh chỉnh mặt nạ (bật/tắt được để đối chứng):
 3. Ổn định theo thời gian (EMA): M_t = alpha * M_curr + (1 - alpha) * M_(t-1).
 """
 
-import math
 from pathlib import Path
-import time
 import cv2
 import mediapipe as mp
 from mediapipe.tasks import python as mp_python
@@ -173,197 +171,51 @@ def feather_mask(mask: np.ndarray, blur_size: int = 11) -> np.ndarray:
     return np.clip(soft, 0.0, 1.0)
 
 
-class OneEuroFilter:
-    """
-    Bộ lọc thích nghi One-Euro (Casiez et al., 2012) làm mượt tọa độ điểm mốc khuôn mặt
-    theo thời gian: đứng yên thì lọc mạnh để kính/nhãn dán không rung, khi quay đầu nhanh
-    thì tự mở băng thông bám tức thì không trễ.
-    """
-
-    def __init__(self, min_cutoff: float = 1.8, beta: float = 0.015, d_cutoff: float = 1.0):
-        self.min_cutoff = float(min_cutoff)
-        self.beta = float(beta)
-        self.d_cutoff = float(d_cutoff)
-        self._x_prev: float | None = None
-        self._dx_prev: float = 0.0
-        self._t_prev: float | None = None
-
-    @staticmethod
-    def _alpha(cutoff: float, dt: float) -> float:
-        tau = 1.0 / (2.0 * math.pi * max(cutoff, 1e-4))
-        return 1.0 / (1.0 + tau / max(dt, 1e-4))
-
-    def reset(self) -> None:
-        self._x_prev = None
-        self._dx_prev = 0.0
-        self._t_prev = None
-
-    def filter(self, x: float, t: float | None = None) -> float:
-        now = time.perf_counter() if t is None else float(t)
-        if self._x_prev is None or self._t_prev is None:
-            self._x_prev = float(x)
-            self._dx_prev = 0.0
-            self._t_prev = now
-            return float(x)
-
-        dt = max(now - self._t_prev, 1e-3)
-        dx = (float(x) - self._x_prev) / dt
-        a_d = self._alpha(self.d_cutoff, dt)
-        dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
-
-        cutoff = self.min_cutoff + self.beta * abs(dx_hat)
-        a = self._alpha(cutoff, dt)
-        x_hat = a * float(x) + (1.0 - a) * self._x_prev
-
-        self._x_prev = x_hat
-        self._dx_prev = dx_hat
-        self._t_prev = now
-        return x_hat
-
-
 def guided_filter_mask(
     guide_bgr: np.ndarray,
     mask: np.ndarray,
-    radius: int = 2,
+    radius: int = 3,
     eps: float = 1.5e-2,
     target_bgr: np.ndarray | None = None,
 ) -> np.ndarray:
     """
-    Color Fast Guided Filter 3 kênh BGR (He, Sun & Tang, 2013):
-    làm mượt mặt nạ bám sát biên thật theo cả độ sáng lẫn màu sắc (phân biệt tốt
-    ngay cả khi áo và nền có cùng độ sáng xám nhưng khác màu) bằng lọc hộp O(N).
+    Fast Guided Filter (He et al.): làm mượt mặt nạ bám sát biên thật của ảnh gốc
+    bằng các phép lọc hộp O(N) (cv2.boxFilter).
 
-    Khi truyền target_bgr (ví dụ ảnh 0.5x của 720p), hệ số tuyến tính (a_r, a_g, a_b, b)
-    được nội suy lên kích thước target_bgr giúp mép tóc/vai sắc nét hơn với chi phí ~1.5 ms CPU.
+    Dùng độ sáng xám đã khử nhiễu nhẹ (Gaussian 3x3) cùng hệ số chính quy hóa eps
+    đủ lớn để bỏ qua nhiễu cảm biến camera nhưng vẫn bám sát biên tóc/vai/tay thực sự.
     """
     p = np.clip(mask.astype(np.float32, copy=False), 0.0, 1.0)
-    if guide_bgr.ndim == 2:
-        g_img = cv2.cvtColor(guide_bgr, cv2.COLOR_GRAY2BGR)
-    else:
-        g_img = guide_bgr
-    if g_img.shape[:2] != p.shape[:2]:
-        g_img = cv2.resize(g_img, (p.shape[1], p.shape[0]), interpolation=cv2.INTER_AREA)
-    # Khử nhiễu cảm biến nhẹ 3x3 để Guided Filter không khuếch đại nhiễu hạt webcam
-    g_f = cv2.GaussianBlur(g_img, (3, 3), 0).astype(np.float32) / 255.0
-    ib, ig, ir = g_f[:, :, 0], g_f[:, :, 1], g_f[:, :, 2]
+    guide_gray = cv2.cvtColor(guide_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    if guide_gray.shape[:2] != p.shape[:2]:
+        guide_gray = cv2.resize(guide_gray, (p.shape[1], p.shape[0]), interpolation=cv2.INTER_AREA)
+    guide_gray = cv2.GaussianBlur(guide_gray, (3, 3), 0)
 
     win = (2 * max(1, int(radius)) + 1, 2 * max(1, int(radius)) + 1)
-    mb = cv2.boxFilter(ib, cv2.CV_32F, win)
-    mg = cv2.boxFilter(ig, cv2.CV_32F, win)
-    mr = cv2.boxFilter(ir, cv2.CV_32F, win)
-    mp_ = cv2.boxFilter(p, cv2.CV_32F, win)
+    mean_i = cv2.boxFilter(guide_gray, cv2.CV_32F, win)
+    mean_p = cv2.boxFilter(p, cv2.CV_32F, win)
+    corr_ip = cv2.boxFilter(guide_gray * p, cv2.CV_32F, win)
+    corr_ii = cv2.boxFilter(guide_gray * guide_gray, cv2.CV_32F, win)
 
-    # Ma trận hiệp phương sai đối xứng 3x3: Sigma + eps*I
-    e = float(eps)
-    v_bb = cv2.boxFilter(ib * ib, cv2.CV_32F, win) - mb * mb + e
-    v_bg = cv2.boxFilter(ib * ig, cv2.CV_32F, win) - mb * mg
-    v_br = cv2.boxFilter(ib * ir, cv2.CV_32F, win) - mb * mr
-    v_gg = cv2.boxFilter(ig * ig, cv2.CV_32F, win) - mg * mg + e
-    v_gr = cv2.boxFilter(ig * ir, cv2.CV_32F, win) - mg * mr
-    v_rr = cv2.boxFilter(ir * ir, cv2.CV_32F, win) - mr * mr + e
+    var_i = np.maximum(corr_ii - mean_i * mean_i, 0.0)
+    cov_ip = corr_ip - mean_i * mean_p
+    a = cov_ip / (var_i + float(eps))
+    b = mean_p - a * mean_i
 
-    cov_bp = cv2.boxFilter(ib * p, cv2.CV_32F, win) - mb * mp_
-    cov_gp = cv2.boxFilter(ig * p, cv2.CV_32F, win) - mg * mp_
-    cov_rp = cv2.boxFilter(ir * p, cv2.CV_32F, win) - mr * mp_
-
-    # Nghịch đảo đóng ma trận đối xứng 3x3 (định thức + ma trận phụ hợp)
-    inv_bb = v_gg * v_rr - v_gr * v_gr
-    inv_bg = v_gr * v_br - v_bg * v_rr
-    inv_br = v_bg * v_gr - v_gg * v_br
-    inv_gg = v_bb * v_rr - v_br * v_br
-    inv_gr = v_br * v_bg - v_bb * v_gr
-    inv_rr = v_bb * v_gg - v_bg * v_bg
-    det = np.maximum(v_bb * inv_bb + v_bg * inv_bg + v_br * inv_br, 1e-12)
-
-    a_b = (inv_bb * cov_bp + inv_bg * cov_gp + inv_br * cov_rp) / det
-    a_g = (inv_bg * cov_bp + inv_gg * cov_gp + inv_gr * cov_rp) / det
-    a_r = (inv_br * cov_bp + inv_gr * cov_gp + inv_rr * cov_rp) / det
-    b_term = mp_ - a_b * mb - a_g * mg - a_r * mr
-
-    mean_ab = cv2.boxFilter(a_b, cv2.CV_32F, win)
-    mean_ag = cv2.boxFilter(a_g, cv2.CV_32F, win)
-    mean_ar = cv2.boxFilter(a_r, cv2.CV_32F, win)
-    mean_b = cv2.boxFilter(b_term, cv2.CV_32F, win)
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, win)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, win)
 
     if target_bgr is not None and target_bgr.shape[:2] != p.shape[:2]:
         th, tw = target_bgr.shape[:2]
-        t_img = cv2.cvtColor(target_bgr, cv2.COLOR_GRAY2BGR) if target_bgr.ndim == 2 else target_bgr
-        t_f = cv2.GaussianBlur(t_img, (3, 3), 0).astype(np.float32) / 255.0
-        mean_ab = cv2.resize(mean_ab, (tw, th), interpolation=cv2.INTER_LINEAR)
-        mean_ag = cv2.resize(mean_ag, (tw, th), interpolation=cv2.INTER_LINEAR)
-        mean_ar = cv2.resize(mean_ar, (tw, th), interpolation=cv2.INTER_LINEAR)
+        full_gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        full_gray = cv2.GaussianBlur(full_gray, (3, 3), 0)
+        mean_a = cv2.resize(mean_a, (tw, th), interpolation=cv2.INTER_LINEAR)
         mean_b = cv2.resize(mean_b, (tw, th), interpolation=cv2.INTER_LINEAR)
-        q = mean_ab * t_f[:, :, 0] + mean_ag * t_f[:, :, 1] + mean_ar * t_f[:, :, 2] + mean_b
+        q = mean_a * full_gray + mean_b
     else:
-        q = mean_ab * ib + mean_ag * ig + mean_ar * ir + mean_b
+        q = mean_a * guide_gray + mean_b
 
     return np.clip(q, 0.0, 1.0).astype(np.float32)
-
-
-def rescue_connected_objects(
-    small_bgr: np.ndarray,
-    subject_mask: np.ndarray,
-    bg_ref_lab: np.ndarray,
-    bg_ref_valid: np.ndarray,
-    diff_threshold: float = 26.0,
-) -> np.ndarray:
-    """
-    Khôi phục vật cầm trên tay (chuột máy tính, điện thoại, ly nước...) bằng
-    trừ nền tĩnh có cổng (Foreground-Gated Background Model) + liên thông chạm chủ thể:
-    - Tính sai khác màu trong không gian LAB (ưu tiên sắc độ a,b hơn độ sáng L để bỏ qua bóng đổ nhẹ).
-    - Nếu quá 22% nền tĩnh đổi đột ngột (rung camera/đổi đèn phòng) thì tự bỏ qua an toàn.
-    - Chỉ giữ các mảng sai khác liên thông trực tiếp với vùng tay/cơ thể người (diện tích hợp lý).
-    """
-    sh, sw = small_bgr.shape[:2]
-    if bg_ref_lab.shape[:2] != (sh, sw) or bg_ref_valid.shape[:2] != (sh, sw):
-        return subject_mask
-    valid_count = int(bg_ref_valid.sum())
-    if valid_count < int(0.10 * sh * sw):
-        return subject_mask
-
-    curr_lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-    dl = np.abs(curr_lab[:, :, 0] - bg_ref_lab[:, :, 0])
-    da = curr_lab[:, :, 1] - bg_ref_lab[:, :, 1]
-    db = curr_lab[:, :, 2] - bg_ref_lab[:, :, 2]
-    dc = np.sqrt(da * da + db * db)
-    color_diff = 0.55 * dl + 1.25 * dc
-
-    changed = (color_diff > float(diff_threshold)) & bg_ref_valid & (subject_mask < 0.5)
-    # Chống nhận nhầm khi camera bị rung hoặc bật/tắt đèn làm đổi cả phòng
-    if int(changed.sum()) > int(0.22 * valid_count):
-        return subject_mask
-
-    changed_u8 = changed.astype(np.uint8) * 255
-    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    changed_clean = cv2.morphologyEx(changed_u8, cv2.MORPH_OPEN, k3)
-    if not np.any(changed_clean):
-        return subject_mask
-
-    # Mở rộng vùng chủ thể 5x5 để kiểm tra các vật thể cầm chạm sát bàn tay/cơ thể
-    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    touch_zone = cv2.dilate((subject_mask >= 0.5).astype(np.uint8), k5) > 0
-
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(changed_clean, connectivity=8)
-    if num_labels <= 1:
-        return subject_mask
-
-    max_obj_area = int(0.14 * sh * sw)
-    min_obj_area = 18
-    rescued = np.zeros((sh, sw), dtype=np.float32)
-    for lbl in range(1, num_labels):
-        area = int(stats[lbl, cv2.CC_STAT_AREA])
-        if min_obj_area <= area <= max_obj_area:
-            comp = labels == lbl
-            if np.any(comp & touch_zone):
-                rescued[comp] = 1.0
-
-    if not np.any(rescued):
-        return subject_mask
-    # Lấp khe hở nhỏ nối giữa tay và vật cầm tay
-    merged = np.maximum(subject_mask, rescued)
-    merged_u8 = (merged >= 0.5).astype(np.uint8) * 255
-    merged_closed = cv2.morphologyEx(merged_u8, cv2.MORPH_CLOSE, k5)
-    return merged_closed.astype(np.float32) / 255.0
 
 
 def smooth_mask_ema(
@@ -431,7 +283,6 @@ class MaskSegmenter:
         self._mp_selfie_idx: int = 0
         self._mp_multiclass_segmenter = None
         self._mp_multiclass_bg_idx: int = 0
-        self._mp_multiclass_hair_idx: int = 1
         self._mp_face_landmarker = None
 
         # Công cụ cho nhánh cổ điển: trừ nền thích nghi MOG2 và Haar Cascade (nếu OpenCV 4.x hỗ trợ)
@@ -450,21 +301,6 @@ class MaskSegmenter:
         # Bộ nhớ mặt nạ khung hình trước cho bộ lọc EMA và khóa kiểm tra đổi trạng thái
         self.prev_mask: np.ndarray | None = None
         self._state_key: tuple | None = None
-
-        # Mô hình nền tĩnh có cổng (chỉ cập nhật ngoài vùng người) phục vụ giữ vật cầm tay
-        self._bg_ref_lab: np.ndarray | None = None
-        self._bg_ref_valid: np.ndarray | None = None
-        self._bg_ref_frames: int = 0
-
-        # Bộ lọc One-Euro chống rung tọa độ 2 mắt và mũi cho nhãn dán khuôn mặt
-        self._lm_filters: dict[str, OneEuroFilter] = {
-            "lx": OneEuroFilter(min_cutoff=1.8, beta=0.015),
-            "ly": OneEuroFilter(min_cutoff=1.8, beta=0.015),
-            "rx": OneEuroFilter(min_cutoff=1.8, beta=0.015),
-            "ry": OneEuroFilter(min_cutoff=1.8, beta=0.015),
-            "nx": OneEuroFilter(min_cutoff=1.8, beta=0.015),
-            "ny": OneEuroFilter(min_cutoff=1.8, beta=0.015),
-        }
 
     def _get_mp_segmenter(self):
         """Khởi tạo MediaPipe ImageSegmenter (selfie_segmenter.tflite) khi cần dùng."""
@@ -514,7 +350,6 @@ class MaskSegmenter:
             self._mp_multiclass_segmenter = mp_vision.ImageSegmenter.create_from_options(options)
             labels = [lb.lower() for lb in getattr(self._mp_multiclass_segmenter, "labels", [])]
             self._mp_multiclass_bg_idx = labels.index("background") if "background" in labels else 0
-            self._mp_multiclass_hair_idx = labels.index("hair") if "hair" in labels else 1
         return self._mp_multiclass_segmenter
 
     def _get_mp_face_landmarker(self):
@@ -535,82 +370,10 @@ class MaskSegmenter:
             self._mp_face_landmarker = mp_vision.FaceLandmarker.create_from_options(options)
         return self._mp_face_landmarker
 
-    def _reset_bg_reference(self) -> None:
-        """Đặt lại mô hình nền tĩnh dùng cho khôi phục vật cầm tay."""
-        self._bg_ref_lab = None
-        self._bg_ref_valid = None
-        self._bg_ref_frames = 0
-
-    def _reset_landmark_filters(self) -> None:
-        """Đặt lại bộ lọc One-Euro của các điểm mốc khuôn mặt."""
-        for flt in self._lm_filters.values():
-            flt.reset()
-
-    def _update_bg_reference(self, small_bgr: np.ndarray, subject_prob: np.ndarray) -> None:
-        """
-        Cập nhật mô hình nền tĩnh theo cơ chế có cổng (Foreground-Gated):
-        CHỈ học màu nền tại các điểm ảnh chắc chắn không phải người (subject_prob < 0.15)
-        để người ngồi yên lâu không bị hòa tan vào nền như MOG2 truyền thống.
-        """
-        sh, sw = small_bgr.shape[:2]
-        curr_lab = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2LAB).astype(np.float32)
-        bg_only = subject_prob < 0.15
-
-        if self._bg_ref_lab is None or self._bg_ref_lab.shape[:2] != (sh, sw):
-            self._bg_ref_lab = curr_lab.copy()
-            self._bg_ref_valid = bg_only.copy()
-            self._bg_ref_frames = 1
-            return
-
-        assert self._bg_ref_valid is not None
-        first_seen = bg_only & (~self._bg_ref_valid)
-        if np.any(first_seen):
-            self._bg_ref_lab[first_seen] = curr_lab[first_seen]
-            self._bg_ref_valid[first_seen] = True
-
-        update_mask = bg_only & self._bg_ref_valid
-        if np.any(update_mask):
-            lr = 0.04
-            self._bg_ref_lab[update_mask] = (
-                (1.0 - lr) * self._bg_ref_lab[update_mask] + lr * curr_lab[update_mask]
-            )
-        self._bg_ref_frames += 1
-
-    def _smooth_face_points(self, face_points: dict, enabled: bool) -> dict:
-        """Làm mượt tọa độ mắt & mũi bằng One-Euro Filter để nhãn dán không rung khi ngồi yên."""
-        if not enabled or not face_points.get("detected"):
-            self._reset_landmark_filters()
-            return face_points
-
-        left_eye = face_points.get("left_eye")
-        right_eye = face_points.get("right_eye")
-        nose = face_points.get("nose")
-        if left_eye is None or right_eye is None or nose is None:
-            self._reset_landmark_filters()
-            return face_points
-
-        now = time.perf_counter()
-        out = dict(face_points)
-        out["left_eye"] = (
-            int(round(self._lm_filters["lx"].filter(left_eye[0], now))),
-            int(round(self._lm_filters["ly"].filter(left_eye[1], now))),
-        )
-        out["right_eye"] = (
-            int(round(self._lm_filters["rx"].filter(right_eye[0], now))),
-            int(round(self._lm_filters["ry"].filter(right_eye[1], now))),
-        )
-        out["nose"] = (
-            int(round(self._lm_filters["nx"].filter(nose[0], now))),
-            int(round(self._lm_filters["ny"].filter(nose[1], now))),
-        )
-        return out
-
     def reset(self) -> None:
-        """Đặt lại trạng thái EMA, bộ trừ nền MOG2, nền tĩnh và bộ lọc landmark."""
+        """Đặt lại trạng thái EMA và bộ trừ nền MOG2 (gọi khi đổi nguồn video)."""
         self.prev_mask = None
         self._state_key = None
-        self._reset_bg_reference()
-        self._reset_landmark_filters()
         self._bg_subtractor = cv2.createBackgroundSubtractorMOG2(
             history=300,
             varThreshold=36,
@@ -690,13 +453,10 @@ class MaskSegmenter:
         small_bgr: np.ndarray,
         orig_w: int,
         orig_h: int,
-        mp_model: str = "selfie",
     ) -> tuple[np.ndarray, dict]:
         """
         Tách vùng khuôn mặt (bao lồi từ các điểm mốc viền mặt) và lấy tọa độ
         hai mắt + mũi trên hệ tọa độ khung hình gốc (orig_w, orig_h).
-        Khi dùng mp_model="multiclass": trừ bỏ tóc mái/hậu cảnh che trán để hiệu ứng
-        mặt (nhất là làm mịn da) không làm mờ lây sang tóc.
         """
         sh, sw = small_bgr.shape[:2]
         mask_small = np.zeros((sh, sw), dtype=np.float32)
@@ -719,26 +479,6 @@ class MaskSegmenter:
         )
         hull = cv2.convexHull(oval_pts)
         cv2.fillConvexPoly(mask_small, hull, 1.0)
-
-        # Khi có mô hình đa lớp: loại trừ phần tóc mái che trán và khe nền sát mép bao lồi
-        if mp_model == "multiclass":
-            mc_seg = self._get_mp_multiclass_segmenter()
-            if mc_seg is not None:
-                mc_res = mc_seg.segment(mp_image)
-                if mc_res.confidence_masks and len(mc_res.confidence_masks) > max(
-                    self._mp_multiclass_bg_idx, self._mp_multiclass_hair_idx
-                ):
-                    bg_p = mc_res.confidence_masks[self._mp_multiclass_bg_idx].numpy_view()
-                    hair_p = mc_res.confidence_masks[self._mp_multiclass_hair_idx].numpy_view()
-                    if bg_p.ndim == 3:
-                        bg_p = bg_p[:, :, 0]
-                    if hair_p.ndim == 3:
-                        hair_p = hair_p[:, :, 0]
-                    occluded = (hair_p > 0.55) | (bg_p > 0.65)
-                    # Chỉ cắt tóc/nền nếu vẫn giữ được phần lớn vùng mặt (tránh mất mặt trên ảnh tổng hợp)
-                    carved = np.where(occluded, 0.0, mask_small).astype(np.float32)
-                    if float(carved.sum()) > 0.35 * float(mask_small.sum()):
-                        mask_small = carved
 
         # Tính tâm 2 mắt và đầu mũi theo kích thước ảnh gốc (orig_w, orig_h)
         eye_a = (
@@ -895,7 +635,6 @@ class MaskSegmenter:
         blur_size: int = 11,
         source_id: str = "",
         mp_model: str | None = None,
-        rescue_objects: bool = True,
     ) -> tuple[np.ndarray, np.ndarray, dict]:
         """
         Tách mặt nạ cho vùng ROI và chạy chuỗi tinh chỉnh (nếu refine=True).
@@ -928,12 +667,10 @@ class MaskSegmenter:
         current_key = (h, w, method, active_mp_model, roi, str(source_id))
         if current_key != self._state_key:
             self.prev_mask = None
-            self._reset_landmark_filters()
             if self._state_key is not None and (
                 self._state_key[0:2] != (h, w) or self._state_key[5] != str(source_id)
             ):
-                # Đổi độ phân giải hoặc nguồn video -> làm mới mô hình nền MOG2 và nền tĩnh
-                self._reset_bg_reference()
+                # Đổi độ phân giải hoặc nguồn video -> làm mới mô hình nền MOG2
                 self._bg_subtractor = cv2.createBackgroundSubtractorMOG2(
                     history=300,
                     varThreshold=36,
@@ -948,9 +685,7 @@ class MaskSegmenter:
         # Bước 2: Tạo mặt nạ chủ thể thô (luôn giữ ngữ nghĩa 1 = chủ thể trước khi tinh chỉnh)
         if method == "mediapipe":
             if roi == "face":
-                subject_small, face_points = self._segment_face_mediapipe(
-                    small_bgr, w, h, mp_model=active_mp_model
-                )
+                subject_small, face_points = self._segment_face_mediapipe(small_bgr, w, h)
             else:
                 subject_small = self._segment_person_mediapipe(small_bgr, mp_model=active_mp_model)
         else:
@@ -958,10 +693,6 @@ class MaskSegmenter:
                 subject_small, face_points = self._segment_face_classical(small_bgr, w, h, scale)
             else:
                 subject_small = self._segment_person_classical(small_bgr)
-
-        # Làm mượt điểm mốc khuôn mặt bằng One-Euro Filter khi bật tinh chỉnh
-        if roi == "face":
-            face_points = self._smooth_face_points(face_points, enabled=refine)
 
         # Mặt nạ thô đúng theo ROI yêu cầu (đảo 1 - subject khi ROI là background)
         raw_small = (1.0 - subject_small) if roi == "background" else subject_small
@@ -995,19 +726,9 @@ class MaskSegmenter:
             low_threshold=low_thr,
         )
 
-        # Khôi phục vật cầm tay (chuột, điện thoại...) chạm cơ thể dựa trên nền tĩnh có cổng
-        if rescue_objects and method == "mediapipe" and roi != "face":
-            if self._bg_ref_frames >= 8 and self._bg_ref_lab is not None and self._bg_ref_valid is not None:
-                morph_subject = rescue_connected_objects(
-                    small_bgr,
-                    morph_subject,
-                    self._bg_ref_lab,
-                    self._bg_ref_valid,
-                )
-            self._update_bg_reference(small_bgr, np.maximum(subject_small, morph_subject))
-
-        # Kết hợp mặt nạ hình thái học sạch với xác suất mềm ở dải biên hẹp, rồi chạy Color Guided Filter 3 kênh
+        # Kết hợp mặt nạ hình thái học sạch với xác suất mềm CHỈ ở dải biên hẹp, rồi bám biên thật bằng Guided Filter
         if method == "mediapipe" and roi != "face":
+            # Chỉ trộn xác suất mềm trong dải biên hẹp (dilate - erode) để vùng thân/nền giữ sắc nét 1.0/0.0
             k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
             m_u8 = (morph_subject > 0.5).astype(np.uint8)
             edge_ring = (cv2.dilate(m_u8, k_ring) - cv2.erode(m_u8, k_ring)) > 0
@@ -1017,32 +738,23 @@ class MaskSegmenter:
                 morph_subject,
             ).astype(np.float32)
 
-            # Ở 720p trở lên, áp hệ số Color Guided Filter lên ảnh dẫn 0.5x (640x360) giúp biên sắc hơn 2x
-            target_guide = (
-                cv2.resize(frame_bgr, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
-                if w >= 960
-                else None
-            )
-            guided_out = guided_filter_mask(
+            # Lọc bám biên 1 lượt duy nhất (radius=2 trên 320px -> biên sắc gọn, không làm mờ đúp)
+            guided_small = guided_filter_mask(
                 small_bgr,
                 soft_seed,
                 radius=2,
-                eps=2.0e-2,
-                target_bgr=target_guide,
+                eps=1.5e-2,
+                target_bgr=None,
             )
-            # Giữ lõi trong (1.0) và nền ngoài (0.0) hoàn toàn sạch không mờ đục
+            # Giữ lõi trong và nền ngoài hoàn toàn sạch (tránh mờ đục ở vai khi thay phông)
             inner_core = cv2.erode(m_u8, k_ring) > 0
             outer_bg = cv2.dilate(m_u8, k_ring) == 0
-            if guided_out.shape[:2] != (small_bgr.shape[0], small_bgr.shape[1]):
-                gh, gw = guided_out.shape[:2]
-                inner_core = cv2.resize(inner_core.astype(np.uint8), (gw, gh), interpolation=cv2.INTER_NEAREST) > 0
-                outer_bg = cv2.resize(outer_bg.astype(np.uint8), (gw, gh), interpolation=cv2.INTER_NEAREST) > 0
-            guided_out = np.where(inner_core, 1.0, np.where(outer_bg, 0.0, guided_out)).astype(np.float32)
+            guided_small = np.where(inner_core, 1.0, np.where(outer_bg, 0.0, guided_small)).astype(np.float32)
 
-            if guided_out.shape[:2] != (h, w):
-                soft_subject = cv2.resize(guided_out, (w, h), interpolation=cv2.INTER_LINEAR)
+            if guided_small.shape[:2] != (h, w):
+                soft_subject = cv2.resize(guided_small, (w, h), interpolation=cv2.INTER_LINEAR)
             else:
-                soft_subject = guided_out
+                soft_subject = guided_small
             soft_subject = np.clip(soft_subject.astype(np.float32), 0.0, 1.0)
         else:
             # Với mặt (Convex Hull) hoặc nhánh cổ điển: dùng Guided Filter nhẹ + Feather mềm

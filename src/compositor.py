@@ -53,58 +53,6 @@ def blend_with_mask(
     return np.clip(blended, 0, 255).astype(np.uint8)
 
 
-def decontaminate_foreground(
-    frame_bgr: np.ndarray,
-    person_mask: np.ndarray,
-) -> np.ndarray:
-    """
-    Khử lem màu nền cũ (Color Spill / Foreground Color Decontamination) trên dải biên
-    bán trong suốt (0.04 < alpha < 0.96) quanh tóc và vai trước khi ghép lên nền mới.
-
-    Nguyên lý vật lý (Image Matting): tại biên, ảnh camera là I = a*F + (1-a)*B_cũ.
-    Hàm ước lượng màu chủ thể sạch F_clean bằng trung bình có trọng số alpha^2 từ vùng
-    lõi chủ thể lân cận ở tỷ lệ 0.5x rồi thay thế mềm trong dải biên, giữ nguyên 100%
-    điểm ảnh lõi (alpha >= 0.96) và vùng nền ngoài (alpha <= 0.04).
-    """
-    h, w = frame_bgr.shape[:2]
-    m = person_mask.astype(np.float32, copy=False)
-    if m.shape[:2] != (h, w):
-        m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
-    m = np.clip(m, 0.0, 1.0)
-
-    edge_band = (m > 0.04) & (m < 0.96)
-    if not np.any(edge_band):
-        return frame_bgr
-
-    sw, sh = (w // 2, h // 2) if w >= 640 else (w, h)
-    small_img = (
-        cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
-        if (sw, sh) != (w, h)
-        else frame_bgr
-    ).astype(np.float32)
-    small_m = (
-        cv2.resize(m, (sw, sh), interpolation=cv2.INTER_AREA)
-        if (sw, sh) != (w, h)
-        else m
-    )
-
-    # Chỉ ước lượng màu sạch từ vùng lõi chắc chắn (alpha >= 0.85) để không bị lẫn màu tường ở dải biên
-    w_fg = np.where(small_m >= 0.85, small_m * small_m, 0.0).astype(np.float32)
-    num = cv2.GaussianBlur(small_img * w_fg[:, :, np.newaxis], (11, 11), 0)
-    den = cv2.GaussianBlur(w_fg, (11, 11), 0)[:, :, np.newaxis]
-    clean_small = np.where(den > 1e-2, num / np.maximum(den, 1e-2), small_img)
-    clean_small = np.clip(clean_small, 0, 255).astype(np.uint8)
-
-    if (sw, sh) != (w, h):
-        clean_full = cv2.resize(clean_small, (w, h), interpolation=cv2.INTER_LINEAR)
-    else:
-        clean_full = clean_small
-
-    # Chỉ thay màu trong dải biên bán trong suốt; cường độ khử tỷ lệ với (1 - alpha)
-    spill_w = np.where(edge_band, np.clip((1.0 - m) * 1.15, 0.0, 0.85), 0.0).astype(np.float32)
-    return blend_with_mask(clean_full, frame_bgr, spill_w)
-
-
 def mask_to_bgr(mask: np.ndarray) -> np.ndarray:
     """Chuyển mặt nạ mềm float32 [0, 1] thành ảnh xám 3 kênh BGR (0..255) để hiển thị."""
     mask_u8 = np.clip(mask * 255.0, 0, 255).astype(np.uint8)
