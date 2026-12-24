@@ -198,14 +198,13 @@ class DigitalImageApp(ctk.CTk):
         left_panel.grid_rowconfigure(1, weight=1)
         left_panel.grid_columnconfigure(0, weight=1)
 
-        # Thanh tiêu đề đồ án + thông số thời gian thực ở cạnh trên
+        # Banner góc trên: Hàng 1 gồm Nhóm 23 (trái) + thông số FPS (phải); Hàng 2 là 3 thành viên nhóm
         header_bar = ctk.CTkFrame(
             left_panel,
             fg_color=PALETTE["well"],
             border_width=1,
             border_color=PALETTE["border"],
             corner_radius=8,
-            height=46,
         )
         header_bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
         header_bar.grid_columnconfigure(0, weight=1)
@@ -213,11 +212,11 @@ class DigitalImageApp(ctk.CTk):
 
         ctk.CTkLabel(
             header_bar,
-            text="Tách người, tinh chỉnh biên & phủ hiệu ứng (CPU)",
+            text="Nhóm 23",
             font=ctk.CTkFont(size=13, weight="bold"),
-            text_color=PALETTE["text"],
+            text_color=PALETTE["accent_text"],
             anchor="w",
-        ).grid(row=0, column=0, sticky="w", padx=(12, 8), pady=10)
+        ).grid(row=0, column=0, sticky="w", padx=(12, 8), pady=(7, 0))
 
         mono_font = "Menlo" if sys.platform == "darwin" else "Consolas"
         self.info_label = ctk.CTkLabel(
@@ -227,7 +226,15 @@ class DigitalImageApp(ctk.CTk):
             text_color=PALETTE["accent_text"],
             anchor="e",
         )
-        self.info_label.grid(row=0, column=1, sticky="e", padx=(8, 12), pady=10)
+        self.info_label.grid(row=0, column=1, sticky="e", padx=(8, 12), pady=(7, 0))
+
+        ctk.CTkLabel(
+            header_bar,
+            text="Trần Thiên Bảo (24110162)  ·  Hoa Vĩ Khang (24110240)  ·  Nguyễn Ngọc Thoại (24110342)",
+            font=ctk.CTkFont(size=12),
+            text_color=PALETTE["text"],
+            anchor="w",
+        ).grid(row=1, column=0, columnspan=2, sticky="w", padx=12, pady=(1, 7))
 
         # Khung chứa video (tắt propagate để ảnh không làm cửa sổ tự phình to)
         self.video_container = ctk.CTkFrame(
@@ -248,46 +255,15 @@ class DigitalImageApp(ctk.CTk):
         )
         self.video_label.pack(expand=True, fill="both")
 
-        # Thanh đáy: Góc trái ghim gọn Nhóm 23 (3 thành viên + môn học), bên phải hiển thị trạng thái
-        footer_bar = ctk.CTkFrame(left_panel, fg_color="transparent")
-        footer_bar.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 10))
-        footer_bar.grid_columnconfigure(0, weight=0)
-        footer_bar.grid_columnconfigure(1, weight=1)
-
-        group_card = ctk.CTkFrame(
-            footer_bar,
-            fg_color=PALETTE["well"],
-            border_width=1,
-            border_color=PALETTE["border"],
-            corner_radius=8,
-        )
-        group_card.grid(row=0, column=0, sticky="w")
-
-        ctk.CTkLabel(
-            group_card,
-            text="Nhóm 23 · Xử lý ảnh số (DIPR430685) · GVHD: PGS.TS. Hoàng Văn Dũng",
-            font=ctk.CTkFont(size=11, weight="bold"),
-            text_color=PALETTE["accent_text"],
-            anchor="w",
-        ).pack(anchor="w", padx=10, pady=(5, 0))
-
-        ctk.CTkLabel(
-            group_card,
-            text="Trần Thiên Bảo (24110162)  ·  Hoa Vĩ Khang (24110240)  ·  Nguyễn Ngọc Thoại (24110342)",
-            font=ctk.CTkFont(size=11),
-            text_color=PALETTE["text"],
-            anchor="w",
-        ).pack(anchor="w", padx=10, pady=(1, 5))
-
+        # Thanh trạng thái gọn ở cạnh dưới khung video
         self.status_label = ctk.CTkLabel(
-            footer_bar,
+            left_panel,
             text="Sẵn sàng xử lý thời gian thực.",
             font=ctk.CTkFont(size=11),
             text_color=PALETTE["muted"],
-            anchor="e",
-            justify="right",
+            anchor="w",
         )
-        self.status_label.grid(row=0, column=1, sticky="e", padx=(12, 2))
+        self.status_label.grid(row=2, column=0, sticky="ew", padx=14, pady=(6, 8))
 
         # ---------------- CỘT PHẢI: BẢNG ĐIỀU KHIỂN ----------------
         right_panel = ctk.CTkFrame(
