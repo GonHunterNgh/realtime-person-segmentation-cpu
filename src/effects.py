@@ -54,7 +54,6 @@ EFFECT_LABELS = {
 STICKER_PRESETS = {
     "glasses.png": (2.3, 0.0),
     "cat_ears.png": (2.5, -1.15),
-    "mustache.png": (1.45, 0.52),
 }
 
 
@@ -113,11 +112,16 @@ def effect_face_blur(frame_bgr: np.ndarray, intensity: float = 0.7) -> np.ndarra
     return cv2.GaussianBlur(frame_bgr, (k, k), 0)
 
 
-def effect_face_mosaic(frame_bgr: np.ndarray, intensity: float = 0.7) -> np.ndarray:
+def effect_face_mosaic(
+    frame_bgr: np.ndarray,
+    intensity: float = 0.7,
+    face_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """
     Tạo hiệu ứng khảm (ô vuông pixelate) che mặt:
     Giảm mẫu (downsample) xuống lưới thô rồi phóng to lại bằng nội suy lân cận gần nhất
     (cv2.INTER_NEAREST) để các ô vuông hiện rõ sắc nét.
+    Khi có face_mask: tính trung bình có trọng số chỉ từ điểm ảnh trong mặt để tránh lem màu nền ở viền hàm.
     """
     intensity = float(np.clip(intensity, 0.0, 1.0))
     if intensity <= 0.0:
@@ -130,6 +134,19 @@ def effect_face_mosaic(frame_bgr: np.ndarray, intensity: float = 0.7) -> np.ndar
 
     small_w = max(1, w // block_size)
     small_h = max(1, h // block_size)
+
+    if face_mask is not None:
+        m = face_mask.astype(np.float32, copy=False)
+        if m.shape[:2] != (h, w):
+            m = cv2.resize(m, (w, h), interpolation=cv2.INTER_LINEAR)
+        w_f = np.clip(m, 0.0, 1.0)
+        weighted = frame_bgr.astype(np.float32) * w_f[:, :, np.newaxis]
+        num = cv2.resize(weighted, (small_w, small_h), interpolation=cv2.INTER_AREA)
+        den = cv2.resize(w_f, (small_w, small_h), interpolation=cv2.INTER_AREA)[:, :, np.newaxis]
+        fallback = cv2.resize(frame_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+        small = np.where(den > 1e-2, num / np.maximum(den, 1e-2), fallback)
+        small_u8 = np.clip(small, 0, 255).astype(np.uint8)
+        return cv2.resize(small_u8, (w, h), interpolation=cv2.INTER_NEAREST)
 
     # Bước 1: Giảm mẫu tạo giá trị trung bình từng khối ô
     small = cv2.resize(frame_bgr, (small_w, small_h), interpolation=cv2.INTER_AREA)
@@ -379,15 +396,16 @@ def effect_person_glow(
     binary_u8 = ((mask >= 0.5).astype(np.uint8)) * 255
     edges = cv2.Canny(binary_u8, 50, 150)
 
-    # Bước 2: Làm dày đường viền và tạo quầng sáng tỏa mềm bằng Gaussian
+    # Bước 2: Làm dày đường viền và tạo quầng sáng tỏa mềm chủ yếu RA NGOÀI biên người
     dilate_size = _to_odd(3 + int(intensity * 6), minimum=3)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_size, dilate_size))
     thick_edges = cv2.dilate(edges, kernel, iterations=1)
 
     blur_size = _to_odd(13 + int(intensity * 24), minimum=9)
     glow_map = cv2.GaussianBlur(thick_edges.astype(np.float32) / 255.0, (blur_size, blur_size), 0)
-    # Tăng độ sáng tâm viền để ánh sáng rõ đẹp trên cả nền sáng
-    glow_map = np.clip(glow_map * (1.2 + intensity * 2.0), 0.0, 1.0)
+    # Hạn chế ánh sáng tràn ngược vào trong cơ thể/khuôn mặt để giữ chủ thể sắc nét
+    outward_weight = 1.0 - 0.75 * np.clip(mask.astype(np.float32, copy=False), 0.0, 1.0)
+    glow_map = np.clip(glow_map * outward_weight * (1.5 + intensity * 2.2), 0.0, 1.0)
 
     # Bước 3: Phủ ánh sáng màu lên ảnh gốc bằng phép cộng có giới hạn [0, 255]
     color = np.array(glow_color, dtype=np.float32).reshape(1, 1, 3)
@@ -400,25 +418,46 @@ def effect_person_glow(
 # NHÓM 3: HIỆU ỨNG VÙNG HẬU CẢNH (ROI = "background")
 # =====================================================================
 
-def effect_bg_blur(frame_bgr: np.ndarray, intensity: float = 0.7) -> np.ndarray:
+def effect_bg_blur(
+    frame_bgr: np.ndarray,
+    intensity: float = 0.7,
+    bg_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """
-    Xóa phông làm mờ hậu cảnh bằng bộ lọc Gaussian.
-    Ở độ phân giải cao (>= 960px), lọc trên ảnh thu gọn 0.5x rồi phóng tuyến tính
-    để vừa giữ hiệu ứng xóa phông mềm vừa đảm bảo tốc độ >= 18 FPS trên CPU.
+    Xóa phông làm mờ hậu cảnh bằng bộ lọc Gaussian chuẩn hóa theo mặt nạ nền
+    (Normalized Background-Only Blur):
+        I_blur = Gaussian(I * W_bg) / (Gaussian(W_bg) + eps)
+
+    Nhờ loại bỏ trọng số điểm ảnh thuộc vùng người trước khi làm mờ, màu tóc/áo/tay
+    không bị lem ra ngoài tạo quầng sáng giả (halo) quanh biên chủ thể.
     """
     intensity = float(np.clip(intensity, 0.0, 1.0))
     if intensity <= 0.0:
         return frame_bgr.copy()
 
     h, w = frame_bgr.shape[:2]
-    if w >= 960:
-        small = cv2.resize(frame_bgr, (w // 2, h // 2), interpolation=cv2.INTER_AREA)
-        k = _to_odd(7 + int(intensity * 24), minimum=5)
-        blurred = cv2.GaussianBlur(small, (k, k), 0)
-        return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+    sw, sh = (w // 2, h // 2) if w >= 640 else (w, h)
+    small = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA) if (sw, sh) != (w, h) else frame_bgr
+    k = _to_odd(7 + int(intensity * 26), minimum=5)
 
-    k = _to_odd(9 + int(intensity * 36), minimum=5)
-    return cv2.GaussianBlur(frame_bgr, (k, k), 0)
+    if bg_mask is not None:
+        m = bg_mask.astype(np.float32, copy=False)
+        if m.shape[:2] != (sh, sw):
+            m = cv2.resize(m, (sw, sh), interpolation=cv2.INTER_AREA)
+        # Bình phương trọng số nền để triệt tiêu màu chủ thể ở dải biên chuyển tiếp
+        w_bg = np.clip(m, 0.0, 1.0) ** 2
+        weighted_img = small.astype(np.float32) * w_bg[:, :, np.newaxis]
+        num = cv2.GaussianBlur(weighted_img, (k, k), 0)
+        den = cv2.GaussianBlur(w_bg, (k, k), 0)[:, :, np.newaxis]
+        fallback = cv2.GaussianBlur(small, (k, k), 0).astype(np.float32)
+        blurred_f32 = np.where(den > 1e-3, num / np.maximum(den, 1e-3), fallback)
+        blurred = np.clip(blurred_f32, 0, 255).astype(np.uint8)
+    else:
+        blurred = cv2.GaussianBlur(small, (k, k), 0)
+
+    if (sw, sh) != (w, h):
+        return cv2.resize(blurred, (w, h), interpolation=cv2.INTER_LINEAR)
+    return blurred
 
 
 def effect_bg_replace(
@@ -443,14 +482,17 @@ def effect_bg_replace(
     return cv2.addWeighted(bg_fitted, intensity, frame_bgr, 1.0 - intensity, 0)
 
 
-def effect_bg_cartoon(frame_bgr: np.ndarray, intensity: float = 0.7) -> np.ndarray:
+def effect_bg_cartoon(
+    frame_bgr: np.ndarray,
+    intensity: float = 0.7,
+    bg_mask: np.ndarray | None = None,
+) -> np.ndarray:
     """
     Chuyển hậu cảnh sang phong cách hoạt hình / đơn giản hóa:
     1. Làm phẳng mảng màu nhưng vẫn giữ biên vật thể bằng bộ lọc song phương (Bilateral Filter).
     2. Tìm nét viền đen bằng lọc trung vị (Median) + phân ngưỡng thích nghi (Adaptive Threshold).
-    3. Kết hợp mảng màu phẳng với nét viền bằng phép AND từng bit (cv2.bitwise_and).
-
-    Tối ưu CPU: xử lý trên ảnh thu gọn 0.5x khi khung hình lớn để duy trì tốc độ thời gian thực.
+    3. Nếu có bg_mask: xóa nét viền giả dọc đường cắt sát chủ thể để không tạo viền đen bám vai/tóc.
+    4. Kết hợp mảng màu phẳng với nét viền bằng phép AND từng bit (cv2.bitwise_and).
     """
     intensity = float(np.clip(intensity, 0.0, 1.0))
     if intensity <= 0.0:
@@ -476,6 +518,15 @@ def effect_bg_cartoon(frame_bgr: np.ndarray, intensity: float = 0.7) -> np.ndarr
         blockSize=9,
         C=int(4 + (1.0 - intensity) * 5),
     )
+
+    # Khử nét viền đen giả chạy dọc sát đường bao chủ thể (tránh halo đen quanh tóc/áo)
+    if bg_mask is not None:
+        m = bg_mask.astype(np.float32, copy=False)
+        if m.shape[:2] != work.shape[:2]:
+            m = cv2.resize(m, (work.shape[1], work.shape[0]), interpolation=cv2.INTER_AREA)
+        fg_u8 = (m < 0.65).astype(np.uint8) * 255
+        seam_band = cv2.dilate(fg_u8, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+        edges[seam_band > 0] = 255
 
     # Bước 3: Áp mặt nạ nét viền đen lên ảnh màu đã làm phẳng
     cartoon = cv2.bitwise_and(color_flat, color_flat, mask=edges)
@@ -546,7 +597,7 @@ def apply_effect(
     if effect_name == "face_blur":
         effect_layer = effect_face_blur(frame_bgr, intensity)
     elif effect_name == "face_mosaic":
-        effect_layer = effect_face_mosaic(frame_bgr, intensity)
+        effect_layer = effect_face_mosaic(frame_bgr, intensity, face_mask=mask)
     elif effect_name == "face_smooth":
         effect_layer = effect_face_smooth(frame_bgr, intensity)
     elif effect_name == "person_gray":
@@ -556,11 +607,11 @@ def apply_effect(
     elif effect_name == "person_sketch":
         effect_layer = effect_person_sketch(frame_bgr, intensity)
     elif effect_name == "bg_blur":
-        effect_layer = effect_bg_blur(frame_bgr, intensity)
+        effect_layer = effect_bg_blur(frame_bgr, intensity, bg_mask=mask)
     elif effect_name == "bg_replace":
         effect_layer = effect_bg_replace(frame_bgr, bg_image, intensity)
     elif effect_name == "bg_cartoon":
-        effect_layer = effect_bg_cartoon(frame_bgr, intensity)
+        effect_layer = effect_bg_cartoon(frame_bgr, intensity, bg_mask=mask)
     else:
         raise ValueError(f"Hiệu ứng không hợp lệ: {effect_name}")
 

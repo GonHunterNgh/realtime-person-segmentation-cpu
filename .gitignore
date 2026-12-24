@@ -25,5 +25,7 @@ Thumbs.db
 outputs/*.png
 outputs/*.jpg
 outputs/sample_gt/
+outputs/demo_11_effects/
+sample/
 assets/sample_test.mp4
 assets/sample_tc02_stationary.mp4

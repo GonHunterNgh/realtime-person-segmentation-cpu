@@ -27,6 +27,7 @@ import numpy as np
 
 
 METHODS = ("mediapipe", "classical")
+MP_MODELS = ("selfie", "multiclass")
 ROIS = ("face", "person", "background")
 
 # Các điểm mốc chuẩn trên lưới khuôn mặt MediaPipe (468/478 điểm)
@@ -97,20 +98,57 @@ def detect_skin_mask(frame_bgr: np.ndarray) -> np.ndarray:
     return skin_u8.astype(np.float32) / 255.0
 
 
+def hysteresis_threshold_mask(
+    mask: np.ndarray,
+    high_threshold: float = 0.55,
+    low_threshold: float = 0.25,
+) -> np.ndarray:
+    """
+    Phân ngưỡng trễ 2 mức (Hysteresis Thresholding) tương tự tư tưởng Canny:
+    - Vùng chắc chắn là chủ thể: mask >= high_threshold.
+    - Vùng biên yếu (tóc, ngón tay, vật cầm sát tay): mask >= low_threshold.
+    Chỉ giữ lại các thành phần liên thông của vùng yếu có chạm vào vùng lõi chắc chắn,
+    giúp giữ chi tiết tay/đồ vật cầm sát người mà vẫn loại nhiễu rời ngoài nền.
+    """
+    m = np.clip(mask.astype(np.float32, copy=False), 0.0, 1.0)
+    low_u8 = (m >= low_threshold).astype(np.uint8)
+    high_bool = m >= high_threshold
+    if not np.any(high_bool):
+        return (m >= high_threshold).astype(np.float32)
+
+    num_labels, labels = cv2.connectedComponents(low_u8, connectivity=8)
+    if num_labels <= 1:
+        return high_bool.astype(np.float32)
+
+    valid_labels = np.unique(labels[high_bool])
+    valid_labels = valid_labels[valid_labels > 0]
+    if valid_labels.size == 0:
+        return high_bool.astype(np.float32)
+
+    keep = np.isin(labels, valid_labels)
+    return keep.astype(np.float32)
+
+
 def refine_morphology(
     mask: np.ndarray,
     open_size: int = 5,
     close_size: int = 9,
     threshold: float = 0.5,
+    low_threshold: float | None = None,
 ) -> np.ndarray:
     """
     Bước 1 chuỗi tinh chỉnh: Lọc hình thái học (Morphological Opening -> Closing).
 
+    - Nếu truyền low_threshold < threshold, dùng phân ngưỡng trễ 2 mức để giữ
+      chi tiết mảnh liên thông với chủ thể trước khi lọc hình thái học.
     - Phép Mở (Opening = Co rồi Giãn, M o B): loại bỏ các đốm nhiễu rời bên ngoài đối tượng.
     - Phép Đóng (Closing = Giãn rồi Co, M • B): lấp kín các lỗ khuyết nhỏ bên trong đối tượng.
     """
-    # Nhị phân hóa mặt nạ thô ở ngưỡng threshold về 0 hoặc 255
-    binary = ((mask >= threshold).astype(np.uint8)) * 255
+    if low_threshold is not None and low_threshold < threshold:
+        hyst = hysteresis_threshold_mask(mask, high_threshold=threshold, low_threshold=low_threshold)
+        binary = (hyst > 0.5).astype(np.uint8) * 255
+    else:
+        binary = ((mask >= threshold).astype(np.uint8)) * 255
 
     k_open = _to_odd(open_size, minimum=3)
     k_close = _to_odd(close_size, minimum=3)
@@ -133,19 +171,68 @@ def feather_mask(mask: np.ndarray, blur_size: int = 11) -> np.ndarray:
     return np.clip(soft, 0.0, 1.0)
 
 
+def guided_filter_mask(
+    guide_bgr: np.ndarray,
+    mask: np.ndarray,
+    radius: int = 3,
+    eps: float = 1.5e-2,
+    target_bgr: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Fast Guided Filter (He et al.): làm mượt mặt nạ bám sát biên thật của ảnh gốc
+    bằng các phép lọc hộp O(N) (cv2.boxFilter).
+
+    Dùng độ sáng xám đã khử nhiễu nhẹ (Gaussian 3x3) cùng hệ số chính quy hóa eps
+    đủ lớn để bỏ qua nhiễu cảm biến camera nhưng vẫn bám sát biên tóc/vai/tay thực sự.
+    """
+    p = np.clip(mask.astype(np.float32, copy=False), 0.0, 1.0)
+    guide_gray = cv2.cvtColor(guide_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    if guide_gray.shape[:2] != p.shape[:2]:
+        guide_gray = cv2.resize(guide_gray, (p.shape[1], p.shape[0]), interpolation=cv2.INTER_AREA)
+    guide_gray = cv2.GaussianBlur(guide_gray, (3, 3), 0)
+
+    win = (2 * max(1, int(radius)) + 1, 2 * max(1, int(radius)) + 1)
+    mean_i = cv2.boxFilter(guide_gray, cv2.CV_32F, win)
+    mean_p = cv2.boxFilter(p, cv2.CV_32F, win)
+    corr_ip = cv2.boxFilter(guide_gray * p, cv2.CV_32F, win)
+    corr_ii = cv2.boxFilter(guide_gray * guide_gray, cv2.CV_32F, win)
+
+    var_i = np.maximum(corr_ii - mean_i * mean_i, 0.0)
+    cov_ip = corr_ip - mean_i * mean_p
+    a = cov_ip / (var_i + float(eps))
+    b = mean_p - a * mean_i
+
+    mean_a = cv2.boxFilter(a, cv2.CV_32F, win)
+    mean_b = cv2.boxFilter(b, cv2.CV_32F, win)
+
+    if target_bgr is not None and target_bgr.shape[:2] != p.shape[:2]:
+        th, tw = target_bgr.shape[:2]
+        full_gray = cv2.cvtColor(target_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+        full_gray = cv2.GaussianBlur(full_gray, (3, 3), 0)
+        mean_a = cv2.resize(mean_a, (tw, th), interpolation=cv2.INTER_LINEAR)
+        mean_b = cv2.resize(mean_b, (tw, th), interpolation=cv2.INTER_LINEAR)
+        q = mean_a * full_gray + mean_b
+    else:
+        q = mean_a * guide_gray + mean_b
+
+    return np.clip(q, 0.0, 1.0).astype(np.float32)
+
+
 def smooth_mask_ema(
     current_mask: np.ndarray,
     prev_mask: np.ndarray | None,
     alpha: float = 0.6,
+    adaptive: bool = False,
 ) -> np.ndarray:
     """
     Bước 3 chuỗi tinh chỉnh: Ổn định mặt nạ theo thời gian bằng bộ lọc EMA
     (Exponential Moving Average):
         M_t = alpha * M_curr + (1 - alpha) * M_(t-1)
 
-    Trong đó alpha trong (0, 1]:
-    - alpha nhỏ -> biên rất êm, ít rung nhưng trễ nhẹ khi di chuyển nhanh.
-    - alpha lớn -> phản ứng nhanh theo chuyển động nhưng biên ổn định ít hơn.
+    Khi adaptive=True (Motion-Adaptive EMA):
+    - Vùng tĩnh/rung biên nhẹ (|M_curr - M_prev| <= 0.20): giữ nguyên hệ số alpha để chống rung mạnh.
+    - Vùng chuyển động nhanh như giơ tay/đồ vật (|M_curr - M_prev| > 0.20): tự tăng hệ số alpha cục bộ
+      lên tới min(0.95, alpha + 0.35) giúp bám chuyển động tức thì, giảm bóng ma.
     """
     curr = np.clip(current_mask.astype(np.float32, copy=False), 0.0, 1.0)
     if prev_mask is None or prev_mask.shape != curr.shape:
@@ -153,8 +240,16 @@ def smooth_mask_ema(
 
     a = float(np.clip(alpha, 0.05, 1.0))
     prev_f32 = prev_mask.astype(np.float32, copy=False)
-    smoothed = cv2.addWeighted(curr, a, prev_f32, 1.0 - a, 0.0)
-    return np.clip(smoothed, 0.0, 1.0)
+    if not adaptive or a >= 0.95:
+        smoothed = cv2.addWeighted(curr, a, prev_f32, 1.0 - a, 0.0)
+        return np.clip(smoothed, 0.0, 1.0)
+
+    diff = np.abs(curr - prev_f32)
+    motion = np.clip((diff - 0.20) / 0.45, 0.0, 1.0)
+    a_max = min(0.95, a + 0.35)
+    alpha_map = a + (a_max - a) * motion
+    smoothed = alpha_map * curr + (1.0 - alpha_map) * prev_f32
+    return np.clip(smoothed, 0.0, 1.0).astype(np.float32)
 
 
 # =====================================================================
@@ -171,17 +266,23 @@ class MaskSegmenter:
         self,
         infer_width: int = 320,
         model_dir: str | Path | None = None,
+        mp_model: str = "selfie",
     ):
         # Suy luận mặt nạ trên khung hình thu gọn (mặc định rộng 320px) để đạt >= 18 FPS ở 720p
         self.infer_width = max(160, int(infer_width))
+        if mp_model not in MP_MODELS:
+            raise ValueError(f"Mô hình MediaPipe không hợp lệ: {mp_model}. Chỉ hỗ trợ {MP_MODELS}")
+        self.mp_model = mp_model
 
         # Đường dẫn mặc định tới thư mục assets/models chứa tệp mô hình MediaPipe Tasks
         default_model_dir = Path(__file__).resolve().parent.parent / "assets" / "models"
         self.model_dir = Path(model_dir) if model_dir is not None else default_model_dir
 
-        # Khởi tạo lười (lazy-load) cho 2 mô hình MediaPipe để khởi động nhanh
+        # Khởi tạo lười (lazy-load) cho các mô hình MediaPipe để khởi động nhanh
         self._mp_segmenter = None
         self._mp_selfie_idx: int = 0
+        self._mp_multiclass_segmenter = None
+        self._mp_multiclass_bg_idx: int = 0
         self._mp_face_landmarker = None
 
         # Công cụ cho nhánh cổ điển: trừ nền thích nghi MOG2 và Haar Cascade (nếu OpenCV 4.x hỗ trợ)
@@ -227,6 +328,30 @@ class MaskSegmenter:
                 self._mp_selfie_idx = 0
         return self._mp_segmenter
 
+    def has_multiclass_model(self) -> bool:
+        """Kiểm tra tệp mô hình selfie_multiclass_256x256.tflite có sẵn trong assets/models/ không."""
+        return (self.model_dir / "selfie_multiclass_256x256.tflite").exists()
+
+    def _get_mp_multiclass_segmenter(self):
+        """
+        Khởi tạo MediaPipe Selfie Multiclass Segmenter (6 lớp: background, hair,
+        body-skin, face-skin, clothes, others). Tự dự phòng về selfie_segmenter nếu thiếu tệp.
+        """
+        if self._mp_multiclass_segmenter is None:
+            model_path = self.model_dir / "selfie_multiclass_256x256.tflite"
+            if not model_path.exists():
+                return None
+            options = mp_vision.ImageSegmenterOptions(
+                base_options=mp_python.BaseOptions(model_asset_path=str(model_path)),
+                running_mode=mp_vision.RunningMode.IMAGE,
+                output_confidence_masks=True,
+                output_category_mask=False,
+            )
+            self._mp_multiclass_segmenter = mp_vision.ImageSegmenter.create_from_options(options)
+            labels = [lb.lower() for lb in getattr(self._mp_multiclass_segmenter, "labels", [])]
+            self._mp_multiclass_bg_idx = labels.index("background") if "background" in labels else 0
+        return self._mp_multiclass_segmenter
+
     def _get_mp_face_landmarker(self):
         """Khởi tạo MediaPipe FaceLandmarker (face_landmarker.task) khi cần tách mặt."""
         if self._mp_face_landmarker is None:
@@ -270,12 +395,48 @@ class MaskSegmenter:
     # NHÁNH 1: MEDIAPIPE (SELFIE SEGMENTATION + FACE LANDMARKER)
     # -----------------------------------------------------------------
 
-    def _segment_person_mediapipe(self, small_bgr: np.ndarray) -> np.ndarray:
-        """Tách mặt nạ vùng người (float32 [0, 1]) bằng MediaPipe Selfie Segmenter."""
-        segmenter = self._get_mp_segmenter()
+    def _segment_person_mediapipe(
+        self,
+        small_bgr: np.ndarray,
+        mp_model: str = "selfie",
+    ) -> np.ndarray:
+        """
+        Tách mặt nạ vùng người (float32 [0, 1]) bằng MediaPipe ImageSegmenter:
+        - mp_model="multiclass": dùng selfie_multiclass_256x256.tflite (6 lớp gồm tóc, da, quần áo
+          và phụ kiện/vật cầm sát người 'others' -> 1 - P(background)), chính xác biên cao hơn.
+        - mp_model="selfie": dùng selfie_segmenter.tflite (244 KB, ~1 ms/khung).
+        """
         rgb = cv2.cvtColor(small_bgr, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
 
+        if mp_model == "multiclass":
+            mc_seg = self._get_mp_multiclass_segmenter()
+            if mc_seg is not None:
+                result = mc_seg.segment(mp_image)
+                if not result.confidence_masks:
+                    return np.zeros(small_bgr.shape[:2], dtype=np.float32)
+                bg_idx = min(self._mp_multiclass_bg_idx, len(result.confidence_masks) - 1)
+                bg_prob = result.confidence_masks[bg_idx].numpy_view()
+                if bg_prob.ndim == 3:
+                    bg_prob = bg_prob[:, :, 0]
+                bg_prob = bg_prob.astype(np.float32)
+
+                # So sánh xác suất lớp chủ thể mạnh nhất (tóc/da/áo/phụ kiện) với nền:
+                # P_fg = max(P_c) / (max(P_c) + P_bg)
+                # -> đảm bảo P_fg >= 0.5 khi và chỉ khi argmax != background, loại bỏ
+                # lỗi cộng dồn đuôi softmax gây đốm giả trên bóng tường.
+                fg_max = np.zeros_like(bg_prob, dtype=np.float32)
+                for idx_c, cmask in enumerate(result.confidence_masks):
+                    if idx_c == bg_idx:
+                        continue
+                    arr = cmask.numpy_view()
+                    if arr.ndim == 3:
+                        arr = arr[:, :, 0]
+                    fg_max = np.maximum(fg_max, arr.astype(np.float32, copy=False))
+                fg_prob = fg_max / (fg_max + bg_prob + 1e-6)
+                return np.clip(fg_prob, 0.0, 1.0)
+
+        segmenter = self._get_mp_segmenter()
         result = segmenter.segment(mp_image)
         if not result.confidence_masks:
             return np.zeros(small_bgr.shape[:2], dtype=np.float32)
@@ -473,14 +634,20 @@ class MaskSegmenter:
         close_size: int = 9,
         blur_size: int = 11,
         source_id: str = "",
+        mp_model: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray, dict]:
         """
         Tách mặt nạ cho vùng ROI và chạy chuỗi tinh chỉnh (nếu refine=True).
 
+        Chuỗi tinh chỉnh đã sửa lỗi đảo hình thái học cho ROI hậu cảnh:
+        - Luôn lọc hình thái học (Hysteresis -> Opening -> Closing) và Fast Guided Filter
+          trên mặt nạ chủ thể (người/mặt) để không ăn mòn tay/tóc/đồ vật cầm trên tay.
+        - Chỉ đảo (1 - mask) sau cùng khi ROI là "background".
+        - Cuối cùng áp dụng Motion-Adaptive EMA để vừa chống rung biên tĩnh vừa bám kịp cử động tay.
+
         Trả về bộ ba (raw_mask, refined_mask, face_points):
             - raw_mask:     Mặt nạ thô float32 [0, 1], kích thước (H, W).
-            - refined_mask: Mặt nạ sau tinh chỉnh (Opening -> Closing -> Gaussian -> EMA),
-                            kích thước (H, W), float32 [0, 1].
+            - refined_mask: Mặt nạ sau tinh chỉnh, kích thước (H, W), float32 [0, 1].
             - face_points:  Từ điển tọa độ {left_eye, right_eye, nose, face_box, detected}.
         """
         if roi not in ROIS:
@@ -488,14 +655,20 @@ class MaskSegmenter:
         if method not in METHODS:
             raise ValueError(f"Phương pháp tách vùng không hợp lệ: {method}. Chỉ hỗ trợ {METHODS}")
 
+        active_mp_model = self.mp_model if mp_model is None else mp_model
+        if active_mp_model not in MP_MODELS:
+            raise ValueError(
+                f"Mô hình MediaPipe không hợp lệ: {active_mp_model}. Chỉ hỗ trợ {MP_MODELS}"
+            )
+
         h, w = frame_bgr.shape[:2]
 
-        # Tự động đặt lại trạng thái EMA khi đổi độ phân giải, nguồn, phương pháp hoặc ROI
-        current_key = (h, w, method, roi, str(source_id))
+        # Tự động đặt lại trạng thái EMA khi đổi độ phân giải, nguồn, phương pháp, mô hình hoặc ROI
+        current_key = (h, w, method, active_mp_model, roi, str(source_id))
         if current_key != self._state_key:
             self.prev_mask = None
             if self._state_key is not None and (
-                self._state_key[0:2] != (h, w) or self._state_key[4] != str(source_id)
+                self._state_key[0:2] != (h, w) or self._state_key[5] != str(source_id)
             ):
                 # Đổi độ phân giải hoặc nguồn video -> làm mới mô hình nền MOG2
                 self._bg_subtractor = cv2.createBackgroundSubtractorMOG2(
@@ -509,20 +682,20 @@ class MaskSegmenter:
         small_bgr, scale = self._downscale_for_infer(frame_bgr)
         face_points = _empty_face_points()
 
-        # Bước 2: Tạo mặt nạ thô theo phương pháp (MediaPipe hoặc Cổ điển) và vùng ROI
+        # Bước 2: Tạo mặt nạ chủ thể thô (luôn giữ ngữ nghĩa 1 = chủ thể trước khi tinh chỉnh)
         if method == "mediapipe":
             if roi == "face":
-                raw_small, face_points = self._segment_face_mediapipe(small_bgr, w, h)
+                subject_small, face_points = self._segment_face_mediapipe(small_bgr, w, h)
             else:
-                person_small = self._segment_person_mediapipe(small_bgr)
-                # Đảo mặt nạ (1 - mask) khi vùng tác động là hậu cảnh (background)
-                raw_small = (1.0 - person_small) if roi == "background" else person_small
+                subject_small = self._segment_person_mediapipe(small_bgr, mp_model=active_mp_model)
         else:
             if roi == "face":
-                raw_small, face_points = self._segment_face_classical(small_bgr, w, h, scale)
+                subject_small, face_points = self._segment_face_classical(small_bgr, w, h, scale)
             else:
-                person_small = self._segment_person_classical(small_bgr)
-                raw_small = (1.0 - person_small) if roi == "background" else person_small
+                subject_small = self._segment_person_classical(small_bgr)
+
+        # Mặt nạ thô đúng theo ROI yêu cầu (đảo 1 - subject khi ROI là background)
+        raw_small = (1.0 - subject_small) if roi == "background" else subject_small
 
         # Nội suy tuyến tính mặt nạ thô về đúng kích thước gốc (W, H)
         if raw_small.shape[:2] != (h, w):
@@ -531,22 +704,84 @@ class MaskSegmenter:
             raw_mask = raw_small.copy()
         raw_mask = np.clip(raw_mask.astype(np.float32), 0.0, 1.0)
 
-        # Bước 3: Chuỗi tinh chỉnh mặt nạ (Hình thái học -> Gaussian -> EMA)
+        # Bước 3: Chuỗi tinh chỉnh mặt nạ trên vùng chủ thể -> đảo ROI nền sau cùng -> EMA
         if not refine:
             # Khi tắt tinh chỉnh: đặt lại prev_mask để lần bật lại không bị bóng ma cũ
             self.prev_mask = None
             return raw_mask, raw_mask.copy(), face_points
 
-        # Chạy hình thái học + Gaussian trên ảnh làm việc (tối ưu tốc độ ở 1280x720)
-        work_mask = raw_small if w >= 960 else raw_mask
-        morph_mask = refine_morphology(work_mask, open_size=open_size, close_size=close_size)
-        soft_mask = feather_mask(morph_mask, blur_size=blur_size)
+        # Chạy hình thái học trên ảnh thu gọn với kernel co giãn tỷ lệ để không ăn mòn tay/ngón ở 720p
+        work_w = small_bgr.shape[1]
+        k_ratio = work_w / 640.0
+        eff_open = _to_odd(max(3, int(round(open_size * k_ratio))), minimum=3)
+        eff_close = _to_odd(max(3, int(round(close_size * k_ratio))), minimum=3)
 
-        if soft_mask.shape[:2] != (h, w):
-            soft_mask = cv2.resize(soft_mask, (w, h), interpolation=cv2.INTER_LINEAR)
-            soft_mask = np.clip(soft_mask.astype(np.float32), 0.0, 1.0)
+        # Nhánh MediaPipe tận dụng xác suất mềm bằng phân ngưỡng trễ 2 mức (giữ tóc & tay/vật liên thông)
+        low_thr = 0.28 if (method == "mediapipe" and roi != "face") else None
+        morph_subject = refine_morphology(
+            subject_small,
+            open_size=eff_open,
+            close_size=eff_close,
+            threshold=0.50,
+            low_threshold=low_thr,
+        )
 
-        refined_mask = smooth_mask_ema(soft_mask, self.prev_mask, alpha=ema_alpha)
+        # Kết hợp mặt nạ hình thái học sạch với xác suất mềm CHỈ ở dải biên hẹp, rồi bám biên thật bằng Guided Filter
+        if method == "mediapipe" and roi != "face":
+            # Chỉ trộn xác suất mềm trong dải biên hẹp (dilate - erode) để vùng thân/nền giữ sắc nét 1.0/0.0
+            k_ring = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+            m_u8 = (morph_subject > 0.5).astype(np.uint8)
+            edge_ring = (cv2.dilate(m_u8, k_ring) - cv2.erode(m_u8, k_ring)) > 0
+            soft_seed = np.where(
+                edge_ring,
+                0.5 * morph_subject + 0.5 * subject_small,
+                morph_subject,
+            ).astype(np.float32)
+
+            # Lọc bám biên 1 lượt duy nhất (radius=2 trên 320px -> biên sắc gọn, không làm mờ đúp)
+            guided_small = guided_filter_mask(
+                small_bgr,
+                soft_seed,
+                radius=2,
+                eps=1.5e-2,
+                target_bgr=None,
+            )
+            # Giữ lõi trong và nền ngoài hoàn toàn sạch (tránh mờ đục ở vai khi thay phông)
+            inner_core = cv2.erode(m_u8, k_ring) > 0
+            outer_bg = cv2.dilate(m_u8, k_ring) == 0
+            guided_small = np.where(inner_core, 1.0, np.where(outer_bg, 0.0, guided_small)).astype(np.float32)
+
+            if guided_small.shape[:2] != (h, w):
+                soft_subject = cv2.resize(guided_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            else:
+                soft_subject = guided_small
+            soft_subject = np.clip(soft_subject.astype(np.float32), 0.0, 1.0)
+        else:
+            # Với mặt (Convex Hull) hoặc nhánh cổ điển: dùng Guided Filter nhẹ + Feather mềm
+            guided_small = guided_filter_mask(
+                small_bgr,
+                morph_subject,
+                radius=3,
+                eps=5e-3,
+                target_bgr=None,
+            )
+            eff_blur = _to_odd(max(3, int(round(blur_size * k_ratio))), minimum=3)
+            soft_small = feather_mask(guided_small, blur_size=eff_blur)
+            if soft_small.shape[:2] != (h, w):
+                soft_subject = cv2.resize(soft_small, (w, h), interpolation=cv2.INTER_LINEAR)
+            else:
+                soft_subject = soft_small
+            soft_subject = np.clip(soft_subject.astype(np.float32), 0.0, 1.0)
+
+        # Đảo mặt nạ SAU KHI tinh chỉnh trên chủ thể để ROI hậu cảnh & ROI người đối xứng chính xác
+        soft_mask = (1.0 - soft_subject) if roi == "background" else soft_subject
+
+        refined_mask = smooth_mask_ema(
+            soft_mask,
+            self.prev_mask,
+            alpha=ema_alpha,
+            adaptive=True,
+        )
         self.prev_mask = refined_mask
         return raw_mask, refined_mask, face_points
 
@@ -555,6 +790,9 @@ class MaskSegmenter:
         if self._mp_segmenter is not None:
             self._mp_segmenter.close()
             self._mp_segmenter = None
+        if self._mp_multiclass_segmenter is not None:
+            self._mp_multiclass_segmenter.close()
+            self._mp_multiclass_segmenter = None
         if self._mp_face_landmarker is not None:
             self._mp_face_landmarker.close()
             self._mp_face_landmarker = None

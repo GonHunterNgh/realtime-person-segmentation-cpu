@@ -30,7 +30,6 @@
 │   ├── bg_beach.jpg         # Ảnh nền mẫu bãi biển (1280×720)
 │   ├── glasses.png          # Nhãn dán kính râm (PNG có kênh alpha)
 │   ├── cat_ears.png         # Nhãn dán tai mèo (PNG có kênh alpha)
-│   ├── mustache.png         # Nhãn dán ria mép (PNG có kênh alpha)
 │   ├── sample_test.mp4      # Video mẫu chuyển động tự sinh khi chạy evaluate.py hoặc main.py --demo
 │   └── sample_tc02_stationary.mp4  # Video mẫu đứng yên tự sinh dành riêng cho TC-02
 ├── outputs/                 # Ảnh chụp từ giao diện, mặt nạ GT mẫu, evidence/ (TC-01..TC-04) và benchmark (.csv / .md)
