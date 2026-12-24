@@ -23,7 +23,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .compositor import blend_with_mask
+from .compositor import blend_with_mask, decontaminate_foreground
 
 
 # Danh sách hiệu ứng theo đúng 3 vùng ROI trong Bảng 3.1
@@ -229,9 +229,21 @@ def apply_face_sticker(
 
     # Bước 1: Tính kích thước nhãn dán theo khoảng cách 2 mắt (intensity chỉnh nhẹ kích cỡ 0.7x..1.3x)
     size_mult = 0.7 + 0.6 * float(np.clip(intensity, 0.0, 1.0))
-    target_w = max(8, int(round(eye_dist * scale_factor * size_mult)))
+    # Ước lượng nhẹ góc quay ngang (Yaw 2.5D) từ độ lệch mũi so với trung điểm 2 mắt
+    yaw_scale_x = 1.0
+    nose = face_points.get("nose")
+    if nose is not None:
+        nx, ny = float(nose[0]), float(nose[1])
+        ux, uy = dx / eye_dist, dy / eye_dist
+        proj_t = ((nx - x_l) * ux + (ny - y_l) * uy) / eye_dist
+        yaw_asym = abs(proj_t - 0.5)
+        if yaw_asym > 0.08:
+            yaw_scale_x = float(np.clip(1.0 - 0.85 * (yaw_asym - 0.08), 0.68, 1.0))
+
+    base_w = max(8, int(round(eye_dist * scale_factor * size_mult)))
     aspect = sticker.shape[0] / max(1, sticker.shape[1])
-    target_h = max(8, int(round(target_w * aspect)))
+    target_h = max(8, int(round(base_w * aspect)))
+    target_w = max(8, int(round(base_w * yaw_scale_x)))
     resized = cv2.resize(sticker, (target_w, target_h), interpolation=cv2.INTER_AREA)
 
     # Bước 2: Tính góc nghiêng đầu theta = atan2(y_R - y_L, x_R - x_L)
@@ -610,6 +622,10 @@ def apply_effect(
         effect_layer = effect_bg_blur(frame_bgr, intensity, bg_mask=mask)
     elif effect_name == "bg_replace":
         effect_layer = effect_bg_replace(frame_bgr, bg_image, intensity)
+        # Khử lem màu nền cũ (Color Decontamination) quanh tóc/vai trước khi trộn lên nền mới
+        person_mask = 1.0 - np.clip(mask.astype(np.float32, copy=False), 0.0, 1.0)
+        clean_fg = decontaminate_foreground(frame_bgr, person_mask)
+        return blend_with_mask(effect_layer, clean_fg, mask)
     elif effect_name == "bg_cartoon":
         effect_layer = effect_bg_cartoon(frame_bgr, intensity, bg_mask=mask)
     else:
