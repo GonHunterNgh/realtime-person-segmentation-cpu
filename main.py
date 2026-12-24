@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import sys
 from tkinter import filedialog
 
 import customtkinter as ctk
@@ -218,10 +219,11 @@ class DigitalImageApp(ctk.CTk):
             anchor="w",
         ).grid(row=0, column=0, sticky="w", padx=(12, 8), pady=10)
 
+        mono_font = "Menlo" if sys.platform == "darwin" else "Consolas"
         self.info_label = ctk.CTkLabel(
             header_bar,
             text="Đang khởi động...",
-            font=ctk.CTkFont(family="Menlo", size=12, weight="bold"),
+            font=ctk.CTkFont(family=mono_font, size=12, weight="bold"),
             text_color=PALETTE["accent_text"],
             anchor="e",
         )
@@ -748,17 +750,23 @@ class DigitalImageApp(ctk.CTk):
         if self._last_raw_bgr is None:
             self.status_label.configure(text="Chưa có khung hình để xuất 11 mẫu.")
             return
+        self.export_11_btn.configure(state="disabled")
         self.status_label.configure(text="Đang xuất 11 mẫu hiệu ứng...")
         self.update_idletasks()
-        saved = export_11_effects_from_frame(
-            self._last_raw_bgr.copy(),
-            output_dir=DEFAULT_OUT_DIR,
-            bg_image=self.bg_image,
-            intensity=float(self.intensity_var.get()),
-        )
-        self.status_label.configure(
-            text=f"Đã xuất {len(saved)} ảnh vào outputs/demo_11_effects/."
-        )
+        try:
+            saved = export_11_effects_from_frame(
+                self._last_raw_bgr.copy(),
+                output_dir=DEFAULT_OUT_DIR,
+                bg_image=self.bg_image,
+                intensity=float(self.intensity_var.get()),
+            )
+            self.status_label.configure(
+                text=f"Đã xuất {len(saved)} ảnh vào outputs/demo_11_effects/."
+            )
+        except Exception as exc:
+            self.status_label.configure(text=f"Xuất 11 mẫu thất bại: {exc}")
+        finally:
+            self.export_11_btn.configure(state="normal")
 
     # =================================================================
     # 4. VÒNG LẶP XỬ LÝ KHUNG HÌNH & HIỂN THỊ GIỮ ĐÚNG TỶ LỆ

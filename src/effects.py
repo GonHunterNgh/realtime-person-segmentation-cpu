@@ -436,7 +436,7 @@ def effect_bg_blur(
         return frame_bgr.copy()
 
     h, w = frame_bgr.shape[:2]
-    sw, sh = (w // 2, h // 2) if w >= 640 else (w, h)
+    sw, sh = (max(1, w // 2), max(1, h // 2)) if (w >= 640 and h >= 2) else (w, h)
     small = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA) if (sw, sh) != (w, h) else frame_bgr
     k = _to_odd(7 + int(intensity * 26), minimum=5)
 
@@ -449,8 +449,11 @@ def effect_bg_blur(
         weighted_img = small.astype(np.float32) * w_bg[:, :, np.newaxis]
         num = cv2.GaussianBlur(weighted_img, (k, k), 0)
         den = cv2.GaussianBlur(w_bg, (k, k), 0)[:, :, np.newaxis]
-        fallback = cv2.GaussianBlur(small, (k, k), 0).astype(np.float32)
-        blurred_f32 = np.where(den > 1e-3, num / np.maximum(den, 1e-3), fallback)
+        if np.any(den <= 1e-3):
+            fallback = small.astype(np.float32)
+            blurred_f32 = np.where(den > 1e-3, num / np.maximum(den, 1e-3), fallback)
+        else:
+            blurred_f32 = num / den
         blurred = np.clip(blurred_f32, 0, 255).astype(np.uint8)
     else:
         blurred = cv2.GaussianBlur(small, (k, k), 0)

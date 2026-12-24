@@ -29,6 +29,13 @@ ASSETS_DIR = APP_DIR / "assets"
 DEFAULT_OUT_DIR = APP_DIR / "outputs" / "demo_11_effects"
 
 
+def _write_or_raise(path: Path, img: np.ndarray) -> Path:
+    """Ghi ảnh ra đĩa và ném lỗi rõ ràng nếu OpenCV ghi thất bại."""
+    if not cv2.imwrite(str(path), img):
+        raise OSError(f"Không ghi được tệp ảnh: {path}")
+    return path
+
+
 def _draw_caption_bar(img_bgr: np.ndarray, title: str) -> np.ndarray:
     """Vẽ thanh nhãn tối mảnh ở cạnh dưới của ô ảnh minh họa."""
     out = img_bgr.copy()
@@ -74,8 +81,7 @@ def export_11_effects_from_frame(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     # Lưu khung hình gốc làm nguồn đối chứng
-    raw_path = out_dir / "00_original.png"
-    cv2.imwrite(str(raw_path), frame_bgr)
+    raw_path = _write_or_raise(out_dir / "00_original.png", frame_bgr)
 
     # Nạp ảnh nền & nhãn dán thực tế
     if bg_image is None:
@@ -139,8 +145,7 @@ def export_11_effects_from_frame(
                 sticker_scale=extra.get("sticker_scale", 2.3),
                 sticker_offset_y=extra.get("sticker_offset_y", 0.0),
             )
-            fpath = out_dir / f"{key}.png"
-            cv2.imwrite(str(fpath), out_img)
+            fpath = _write_or_raise(out_dir / f"{key}.png", out_img)
             saved[key] = fpath
             grid_tiles.append(_draw_caption_bar(out_img, label))
             if eff_name == "bg_blur":
@@ -158,8 +163,7 @@ def export_11_effects_from_frame(
                 sticker_scale=c_scale,
                 sticker_offset_y=c_off,
             )
-            cat_path = out_dir / "04b_face_sticker_cat_ears.png"
-            cv2.imwrite(str(cat_path), out_cat)
+            cat_path = _write_or_raise(out_dir / "04b_face_sticker_cat_ears.png", out_cat)
             saved["04b_face_sticker_cat_ears"] = cat_path
 
         # Dựng bảng tổng hợp 12 ô (Ảnh gốc + 11 hiệu ứng) bố cục 3 hàng x 4 cột
@@ -167,15 +171,13 @@ def export_11_effects_from_frame(
         resized_tiles = [cv2.resize(t, (tile_w, tile_h), interpolation=cv2.INTER_AREA) for t in grid_tiles]
         rows = [np.hstack(resized_tiles[r * 4 : (r + 1) * 4]) for r in range(3)]
         showcase_grid = np.vstack(rows)
-        grid_path = out_dir / "demo_11_effects_grid.png"
-        cv2.imwrite(str(grid_path), showcase_grid)
+        grid_path = _write_or_raise(out_dir / "demo_11_effects_grid.png", showcase_grid)
         saved["grid_11_effects"] = grid_path
 
         # Dựng khung đối chứng 2x2 cho bg_blur
         if bg_blur_out is not None:
             grid_2x2 = build_comparison_grid(frame_bgr, raw_bg, ref_bg, bg_blur_out)
-            g2x2_path = out_dir / "demo_grid_2x2_bg_blur.png"
-            cv2.imwrite(str(g2x2_path), grid_2x2)
+            g2x2_path = _write_or_raise(out_dir / "demo_grid_2x2_bg_blur.png", grid_2x2)
             saved["grid_2x2"] = g2x2_path
 
             # Đối chứng trực quan Trước (Selfie cũ + blur lem viền) vs Sau (Multiclass + 5 tối ưu DIP)
@@ -189,8 +191,7 @@ def export_11_effects_from_frame(
             c3 = _draw_caption_bar(cv2.resize(old_blur, (cw, ch)), "Truoc: Xoa phong cu (lem halo)")
             c4 = _draw_caption_bar(cv2.resize(bg_blur_out, (cw, ch)), "Sau: Normalized BG Blur (khong halo)")
             cmp_img = np.vstack((np.hstack((c1, c2)), np.hstack((c3, c4))))
-            cmp_path = out_dir / "compare_before_after_accuracy.png"
-            cv2.imwrite(str(cmp_path), cmp_img)
+            cmp_path = _write_or_raise(out_dir / "compare_before_after_accuracy.png", cmp_img)
             saved["compare_accuracy"] = cmp_path
     finally:
         seg.close()
