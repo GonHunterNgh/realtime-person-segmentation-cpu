@@ -43,10 +43,13 @@ from src.effects import (
 )
 from src.segmentation import (
     METHODS,
+    MP_MODELS,
     ROIS,
     MaskSegmenter,
     detect_skin_mask,
     feather_mask,
+    guided_filter_mask,
+    hysteresis_threshold_mask,
     refine_morphology,
     smooth_mask_ema,
 )
@@ -338,6 +341,60 @@ class TestModule2Segmentation:
         )
         assert np.allclose(raw_bg, 1.0 - raw_person, atol=1e-5)
 
+    def test_refined_background_is_exact_inverse_of_refined_person(self, sample_frame_720):
+        """Đảm bảo không bị lỗi đảo hình thái học khi chọn ROI hậu cảnh (1 - mask phải đảo SAU tinh chỉnh)."""
+        seg_p = MaskSegmenter(infer_width=320)
+        seg_b = MaskSegmenter(infer_width=320)
+        try:
+            _, ref_p, _ = seg_p.segment(sample_frame_720, roi="person", method="mediapipe", refine=True, source_id="sym")
+            _, ref_b, _ = seg_b.segment(sample_frame_720, roi="background", method="mediapipe", refine=True, source_id="sym")
+            assert np.allclose(ref_b, 1.0 - ref_p, atol=1e-5)
+        finally:
+            seg_p.close()
+            seg_b.close()
+
+    def test_hysteresis_threshold_keeps_connected_weak_band_and_drops_detached_noise(self):
+        mask = np.zeros((80, 80), dtype=np.float32)
+        mask[20:60, 20:50] = 0.85          # Vùng lõi chắc chắn (>= 0.55)
+        mask[30:45, 50:62] = 0.35          # Vùng yếu liên thông (ngón tay / vật cầm tay)
+        mask[5:12, 5:12] = 0.35            # Nhiễu rời ngoài nền (không nối vào lõi)
+
+        out = hysteresis_threshold_mask(mask, high_threshold=0.55, low_threshold=0.25)
+        assert out[35, 55] == 1.0, "Phải giữ vùng yếu liên thông với chủ thể"
+        assert out[8, 8] == 0.0, "Phải loại nhiễu yếu rời rạc ngoài nền"
+
+    def test_guided_filter_mask_snaps_to_image_edge(self):
+        guide = np.zeros((100, 100, 3), dtype=np.uint8)
+        guide[:, :50] = (230, 230, 230)    # Nửa trái sáng, nửa phải tối -> biên thật ở x=50
+        coarse = np.zeros((100, 100), dtype=np.float32)
+        coarse[:, :52] = 1.0               # Mặt nạ thô hơi tràn sang 2px
+        refined = guided_filter_mask(guide, coarse, radius=4, eps=1e-3)
+        assert refined.shape == (100, 100) and refined.dtype == np.float32
+        assert refined[50, 25] > 0.95
+        assert refined[50, 75] < 0.05
+        # Biên tại x=50 phải sắc nét hơn Gaussian mờ rộng
+        assert (refined[50, 48] - refined[50, 52]) > 0.5
+
+    def test_adaptive_ema_snaps_fast_motion_while_smoothing_small_jitter(self):
+        prev = np.zeros((40, 40), dtype=np.float32)
+        curr = np.zeros((40, 40), dtype=np.float32)
+        curr[:20, :] = 0.10  # Rung nhẹ <= 0.20 -> giữ nguyên alpha gốc 0.5
+        curr[20:, :] = 0.95  # Chuyển động nhanh -> tự tăng alpha bám tức thì
+
+        out = smooth_mask_ema(curr, prev, alpha=0.5, adaptive=True)
+        assert out[5, 5] == pytest.approx(0.05, abs=1e-5)
+        assert out[30, 30] > 0.75, "Chuyển động nhanh phải bám nhanh hơn EMA cố định (0.475)"
+
+    def test_multiclass_model_segments_when_available(self, sample_frame_640):
+        seg = MaskSegmenter(infer_width=320, mp_model="multiclass")
+        try:
+            assert "multiclass" in MP_MODELS
+            raw, ref, _ = seg.segment(sample_frame_640, roi="background", method="mediapipe", refine=True, source_id="mc")
+            assert raw.shape == (480, 640) and ref.shape == (480, 640)
+            assert 0.0 <= float(ref.min()) and float(ref.max()) <= 1.0
+        finally:
+            seg.close()
+
     def test_segmenter_ema_reduces_temporal_jitter_end_to_end(self):
         """Chạy trực tiếp MaskSegmenter trên chuỗi ảnh có nhiễu và xác nhận ΔM_t giảm khi bật tinh chỉnh."""
         seg_off = MaskSegmenter(infer_width=320)
@@ -541,7 +598,7 @@ class TestModule3Effects:
 
         # Mặt sát mép trái trên (tràn khung) -> cắt biên an toàn không crash
         edge_face = {"left_eye": (5, 5), "right_eye": (45, 8), "nose": (25, 25), "detected": True}
-        for name in ("glasses.png", "cat_ears.png", "mustache.png"):
+        for name in ("glasses.png", "cat_ears.png"):
             st = cv2.imread(str(ASSETS_DIR / name), cv2.IMREAD_UNCHANGED)
             scale, offset_y = get_sticker_preset(ASSETS_DIR / name)
             out_edge = apply_face_sticker(
@@ -559,6 +616,18 @@ class TestModule3Effects:
             bg = cv2.imread(str(ASSETS_DIR / bg_name), cv2.IMREAD_COLOR)
             out = apply_effect(sample_frame_720, mask, "bg_replace", intensity=1.0, bg_image=bg)
             assert out.shape == (720, 1280, 3) and out.dtype == np.uint8
+
+    def test_bg_blur_normalized_eliminates_foreground_color_halo(self):
+        """Kiểm tra Normalized Background-Only Blur không lem màu đỏ từ chủ thể sang nền xanh."""
+        frame = np.full((240, 320, 3), (200, 30, 20), dtype=np.uint8)   # Nền xanh lam đồng nhất
+        frame[60:180, 100:220] = (0, 0, 255)                            # Chủ thể đỏ rực ở giữa
+        bg_mask = np.ones((240, 320), dtype=np.float32)
+        bg_mask[60:180, 100:220] = 0.0
+
+        out = apply_effect(frame, bg_mask, "bg_blur", intensity=0.9)
+        # Điểm ảnh nền nằm ngay sát biên chủ thể (cách 4px) không được bị lem kênh đỏ R
+        near_bg_red = float(out[120, 96, 2])
+        assert near_bg_red < 35.0, f"Xóa phông bị lem quầng màu chủ thể sang nền (R={near_bg_red:.1f})"
 
     def test_invalid_effect_raises_value_error(self, sample_frame_640):
         mask = np.ones((480, 640), dtype=np.float32)

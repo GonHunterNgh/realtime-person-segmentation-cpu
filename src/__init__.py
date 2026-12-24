@@ -34,10 +34,13 @@ from .effects import (
 )
 from .segmentation import (
     METHODS,
+    MP_MODELS,
     ROIS,
     MaskSegmenter,
     detect_skin_mask,
     feather_mask,
+    guided_filter_mask,
+    hysteresis_threshold_mask,
     refine_morphology,
     smooth_mask_ema,
 )
@@ -48,11 +51,14 @@ __all__ = [
     "apply_clahe_lab",
     "preprocess_frame",
     "METHODS",
+    "MP_MODELS",
     "ROIS",
     "MaskSegmenter",
     "detect_skin_mask",
+    "hysteresis_threshold_mask",
     "refine_morphology",
     "feather_mask",
+    "guided_filter_mask",
     "smooth_mask_ema",
     "EFFECTS_BY_ROI",
     "EFFECT_LABELS",
